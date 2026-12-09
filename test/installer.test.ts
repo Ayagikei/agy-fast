@@ -39,6 +39,42 @@ describe("installer", () => {
     return env;
   }
 
+  it("probes the configured Node and recovers if the POSIX hook pin disappears", { skip: process.platform === "win32" }, async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-node-path-"));
+    try {
+      const target = path.join(root, "plugin"), pin = path.join(root, "pinned 'node");
+      const marker = path.join(root, "probe.log");
+      await fs.writeFile(pin, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PROBE_LOG"\nexec "$REAL_NODE" "$@"\n', { mode: 0o755 });
+      const env = makeIsolatedEnv(root, { AGY_FAST_NODE_PATH: pin, REAL_NODE: process.execPath, PROBE_LOG: marker });
+      const run = (args: string[]) => execFileSync(process.execPath, [INSTALL_SCRIPT, ...args, "--target", target, "--no-acp"], { env, encoding: "utf8" });
+      run(["install", "--no-enable"]);
+      const readConfig = async () => JSON.parse(await fs.readFile(path.join(target, "mcp_config.json"), "utf8"));
+      assert.equal((await readConfig()).mcpServers.fast.command, pin);
+      await fs.writeFile(marker, "");
+      assert.ok(run(["doctor"]).includes("Node command: " + pin));
+      assert.match(await fs.readFile(marker, "utf8"), /dist\/mcp-server\.mjs/);
+      const hooks = JSON.parse(await fs.readFile(path.join(target, "hooks.json"), "utf8"));
+      const cmd = hooks["agy-fast-snapshot"].SessionStart[0].command;
+      await fs.rm(pin);
+      const failed = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json", "--target", target, "--no-acp"], { env, encoding: "utf8" });
+      assert.match(JSON.parse(failed.stdout).nodeWarning, /missing/);
+      await fs.symlink(process.execPath, path.join(root, "node"));
+      await fs.mkdir(path.join(root, "dist"));
+      await fs.writeFile(path.join(root, "plugin.json"), "{}");
+      await fs.writeFile(path.join(root, "dist", "session-start.mjs"), "console.log('fallback-ok')");
+      assert.equal(execFileSync("/bin/sh", ["-c", cmd], { env: { ...env, PLUGIN_ROOT: root, PATH: root + ":/usr/bin:/bin" }, encoding: "utf8" }).trim(), "fallback-ok");
+      delete env.AGY_FAST_NODE_PATH;
+      run(["config", "--json"]);
+      assert.equal((await readConfig()).mcpServers.fast.command, pin);
+      env.AGY_FAST_NODE_PATH = "node";
+      run(["config", "--tool-loading", "lazy"]);
+      assert.equal((await readConfig()).mcpServers.fast.command, "node");
+      assert.match(JSON.parse(run(["doctor", "--json"])).nodeWarning, /PATH/);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("installs, runs doctor, upgrades idempotently, and uninstalls cleanly in isolated HOME", async () => {
     const env = makeIsolatedEnv(fakeHome);
     const expectedDir = path.join(fakeHome, ".gemini", "config", "plugins", "agy-fast");
@@ -70,18 +106,20 @@ describe("installer", () => {
     }
     await assert.rejects(fs.stat(path.join(expectedDir, "node_modules")));
 
-    // Verify installed mcp_config.json enables eager tool loading for all 5 tools
-    const installedMcpCfg = JSON.parse(
-      await fs.readFile(path.join(expectedDir, "mcp_config.json"), "utf8"),
-    ) as {
-      mcpServers?: { fast?: { tools?: Record<string, { eager?: boolean }> } };
-    };
-    for (const toolName of ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"]) {
-      assert.equal(
-        installedMcpCfg.mcpServers?.fast?.tools?.[toolName]?.eager,
-        true,
-        `Expected ${toolName} to have eager: true in mcp_config.json`,
-      );
+    const installedMcp = JSON.parse(await fs.readFile(path.join(expectedDir, "mcp_config.json"), "utf8")).mcpServers.fast;
+    assert.equal(installedMcp.tools, undefined);
+    assert.ok(path.isAbsolute(installedMcp.command));
+    assert.equal(await fs.realpath(installedMcp.command), await fs.realpath(process.execPath));
+    if (process.platform !== "win32") {
+      const hooks = JSON.parse(await fs.readFile(path.join(expectedDir, "hooks.json"), "utf8"));
+      const cmd = hooks["agy-fast-snapshot"].SessionStart[0].command;
+      const probeRoot = path.join(fakeHome, "loader probe");
+      await fs.mkdir(path.join(probeRoot, "dist"), { recursive: true });
+      await fs.writeFile(path.join(probeRoot, "plugin.json"), "{}");
+      await fs.writeFile(path.join(probeRoot, "dist/session-start.mjs"), "console.log(process.execPath)");
+      assert.equal(execFileSync("/bin/sh", ["-c", cmd], {
+        env: { ...env, PATH: "/usr/bin:/bin", PLUGIN_ROOT: probeRoot }, encoding: "utf8",
+      }).trim(), process.execPath);
     }
 
     // Doctor passes when run both from source and from installed directory
@@ -90,6 +128,7 @@ describe("installer", () => {
       encoding: "utf8",
     });
     assert.match(docOut, /MCP server\s+: OK/);
+    assert.ok(docOut.includes("Node command: " + installedMcp.command));
     assert.match(docOut, /Host compat\s+: editsFormat=auto/);
     assert.match(docOut, /Version\s+: v\d+\.\d+\.\d+/);
     assert.match(docOut, /Auto-update\s+: notify/);
@@ -854,7 +893,7 @@ describe("installer", () => {
         // 7. Windows isolated copy install --profile readonly propagates mcp_config.json tools to isolated profile
         execFileSync(
           process.execPath,
-          [INSTALL_SCRIPT, "install", "--no-enable", "--profile", "readonly"],
+          [INSTALL_SCRIPT, "install", "--no-enable", "--profile", "readonly", "--tool-loading=eager"],
           { env, encoding: "utf8" },
         );
         assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
@@ -1091,7 +1130,7 @@ describe("installer", () => {
       const afterReinstall = JSON.parse(await fs.readFile(mcpConfigPath, "utf8"));
       assert.equal(afterReinstall.mcpServers.fast.tools, undefined);
 
-      // 3. `config --tool-loading eager` flips installed mcp_config.json back to 5/5 eager in-place
+      // 3. `config --tool-loading eager` flips installed mcp_config.json back to lazy in-place
       const eagerOut = execFileSync(
         process.execPath,
         [INSTALL_SCRIPT, "config", "--no-acp", "--tool-loading", "eager"],
@@ -1468,7 +1507,7 @@ describe("installer", () => {
       // 2. Antigravity mcp_config.json uses tools.<name>.eager (no invalid toolLoading key) and respects --tool-loading lazy
       const agyOut = execFileSync(
         process.execPath,
-        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--target", customTarget],
+        [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--tool-loading=eager", "--target", customTarget],
         { env, encoding: "utf8" },
       );
       const agyCfg = JSON.parse(agyOut);
@@ -1552,6 +1591,7 @@ describe("installer", () => {
           "--quiet",
           "--host",
           "antigravity",
+          "--tool-loading=eager",
           "--tools",
           "batch_search,quick_outline",
           "--target",
@@ -1799,7 +1839,7 @@ describe("installer", () => {
         );
         const cleared = JSON.parse(clearedOut);
         assert.equal(cleared.saved.repoUrl, undefined, `repoUrl should be removed for --repo=${resetTok}`);
-        assert.equal(cleared.effective.repoUrl, "https://github.com/INK-Q/agy-fast.git");
+        assert.equal(cleared.effective.repoUrl, "https://github.com/Ayagikei/agy-fast.git");
         const diskCfg = JSON.parse(await fs.readFile(cfgPath, "utf8"));
         assert.equal("repoUrl" in diskCfg, false);
       }
@@ -1827,9 +1867,9 @@ describe("installer", () => {
         autoUpdate: "notify",
         checkIntervalHours: 4,
         channel: "release",
-        repoUrl: "https://github.com/INK-Q/agy-fast.git",
+        repoUrl: "https://github.com/Ayagikei/agy-fast.git",
         editsFormat: "auto",
-        toolLoading: "eager",
+        toolLoading: "lazy",
         toolProfile: "full",
         spill: true,
       });
@@ -2041,10 +2081,10 @@ describe("installer", () => {
       assert.equal(missingJson.installed, false);
       assert.equal(missingJson.targetDir, missingTarget);
 
-      // 2. Install cleanly (default 5/5 eager)
+      // 2. Install explicitly eager to exercise the lazy env mismatch
       execFileSync(
         process.execPath,
-        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        [INSTALL_SCRIPT, "install", "--tool-loading=eager", "--no-enable", "--no-acp"],
         { env: makeCleanEnv(), encoding: "utf8" },
       );
 
@@ -2375,7 +2415,7 @@ describe("installer", () => {
       };
       const env = makeCleanEnv();
 
-      // 1. P1-2: install --tool-loading lazy -> config --reset -> doctor reports eager, 5/5, mismatch: false
+      // 1. P1-2: install --tool-loading lazy -> config --reset -> doctor reports lazy, 0/5, mismatch: false
       const customTarget = path.join(uxHome, "custom-reset-plugin");
       execFileSync(
         process.execPath,
@@ -2409,7 +2449,7 @@ describe("installer", () => {
           { env, encoding: "utf8" },
         ),
       );
-      assert.match(resetRes.appliedToolLoadingNote, /Applied 'eager' mode/);
+      assert.match(resetRes.appliedToolLoadingNote, /Applied 'lazy' mode/);
 
       const afterResetDoc = JSON.parse(
         execFileSync(
@@ -2418,11 +2458,11 @@ describe("installer", () => {
           { env, encoding: "utf8" },
         ),
       );
-      assert.equal(afterResetDoc.toolLoading.effective, "eager");
-      assert.equal(afterResetDoc.toolLoading.eagerCount, 5);
+      assert.equal(afterResetDoc.toolLoading.effective, "lazy");
+      assert.equal(afterResetDoc.toolLoading.eagerCount, 0);
       assert.equal(afterResetDoc.toolLoading.mismatch, false);
 
-      // 2. P1-3 case A: custom --project / --target with AGY_FAST_TOOL_LOADING=lazy includes --target and distinguishes env var
+      // 2. P1-3 case A: custom --project / --target with AGY_FAST_TOOL_LOADING=eager includes --target and distinguishes env var
       execFileSync(
         process.execPath,
         [INSTALL_SCRIPT, "install", "--project", projDir, "--no-enable", "--no-acp"],
@@ -2432,11 +2472,11 @@ describe("installer", () => {
       const projEnvHintOut = execFileSync(
         process.execPath,
         [INSTALL_SCRIPT, "doctor", "--project", projDir, "--no-acp"],
-        { env: makeCleanEnv({ AGY_FAST_TOOL_LOADING: "lazy" }), encoding: "utf8" },
+        { env: makeCleanEnv({ AGY_FAST_TOOL_LOADING: "eager" }), encoding: "utf8" },
       );
       assert.match(
         projEnvHintOut,
-        /Hint: AGY_FAST_TOOL_LOADING=lazy overrides mcp_config\.json; unset it or run 'node ".*install\.mjs" config --tool-loading lazy --target ".*"'\s+to persist & sync\./,
+        /Hint: AGY_FAST_TOOL_LOADING=eager overrides mcp_config\.json; unset it or run 'node ".*install\.mjs" config --tool-loading eager --target ".*"'\s+to persist & sync\./,
       );
       assert.ok(projEnvHintOut.includes(`--target "${projTarget}"`));
 
@@ -2449,7 +2489,7 @@ describe("installer", () => {
       );
       execFileSync(
         process.execPath,
-        [INSTALL_SCRIPT, "config", "--tool-loading=lazy", "--target", linkedTarget, "--quiet"],
+        [INSTALL_SCRIPT, "config", "--tool-loading=eager", "--target", linkedTarget, "--quiet"],
         { env, encoding: "utf8" },
       );
       const linkSavedMismatch = execFileSync(
@@ -2459,7 +2499,7 @@ describe("installer", () => {
       );
       assert.match(
         linkSavedMismatch,
-        /Hint: toolLoading='lazy' differs from mcp_config\.json \(skipped automatic rewrite for symlink install; edit mcp_config\.json manually or reinstall as a copied install\)\./,
+        /Hint: toolLoading='eager' differs from mcp_config\.json \(skipped automatic rewrite for symlink install; edit mcp_config\.json manually or reinstall as a copied install\)\./,
       );
       assert.doesNotMatch(linkSavedMismatch, /config --tool-loading/);
 
@@ -2471,11 +2511,11 @@ describe("installer", () => {
       const linkEnvMismatch = execFileSync(
         process.execPath,
         [INSTALL_SCRIPT, "doctor", "--target", linkedTarget, "--no-acp"],
-        { env: makeCleanEnv({ AGY_FAST_TOOL_LOADING: "lazy" }), encoding: "utf8" },
+        { env: makeCleanEnv({ AGY_FAST_TOOL_LOADING: "eager" }), encoding: "utf8" },
       );
       assert.match(
         linkEnvMismatch,
-        /Hint: AGY_FAST_TOOL_LOADING=lazy differs from mcp_config\.json \(symlink install is not rewritten automatically; unset env or edit mcp_config\.json manually\)\./,
+        /Hint: AGY_FAST_TOOL_LOADING=eager differs from mcp_config\.json \(symlink install is not rewritten automatically; unset env or edit mcp_config\.json manually\)\./,
       );
       assert.doesNotMatch(linkEnvMismatch, /config --tool-loading/);
 
@@ -2485,7 +2525,7 @@ describe("installer", () => {
         [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
         { env, encoding: "utf8" },
       );
-      await fs.writeFile(cfgPath, `${JSON.stringify({ toolLoading: "lazy" }, null, 2)}\n`, "utf8");
+      await fs.writeFile(cfgPath, `${JSON.stringify({ toolLoading: "eager" }, null, 2)}\n`, "utf8");
       const globalSavedMismatch = execFileSync(
         process.execPath,
         [INSTALL_SCRIPT, "doctor", "--no-acp"],
@@ -2493,7 +2533,7 @@ describe("installer", () => {
       );
       assert.match(
         globalSavedMismatch,
-        /Hint: run 'node ".*install\.mjs" config --tool-loading lazy' to sync mcp_config\.json\./,
+        /Hint: run 'node ".*install\.mjs" config --tool-loading eager' to sync mcp_config\.json\./,
       );
       assert.doesNotMatch(globalSavedMismatch, /--target/);
 
@@ -2504,7 +2544,7 @@ describe("installer", () => {
       );
       assert.match(
         projSavedMismatch,
-        /Hint: run 'node ".*install\.mjs" config --tool-loading lazy --target ".*"' to sync mcp_config\.json\./,
+        /Hint: run 'node ".*install\.mjs" config --tool-loading eager --target ".*"' to sync mcp_config\.json\./,
       );
       assert.ok(projSavedMismatch.includes(`--target "${projTarget}"`));
 
@@ -2630,7 +2670,7 @@ describe("installer", () => {
       // 1. install --profile=readonly restricts args --tools and eager map to 3 read-only tools and passes doctor cleanly
       const roInstall = execFileSync(
         process.execPath,
-        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--profile=readonly"],
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--profile=readonly", "--tool-loading=eager"],
         { env, encoding: "utf8" },
       );
       assert.match(roInstall, /Applied MCP tool profile: readonly/);
@@ -2734,12 +2774,12 @@ describe("installer", () => {
       );
       assert.equal(resetJson.saved.toolProfile, undefined);
       assert.equal(resetJson.effective.toolProfile, "full");
-      assert.equal(resetJson.effective.toolLoading, "eager");
-      assert.match(resetJson.appliedToolLoadingNote, /Applied 'eager' mode \(profile='full'\)/);
+      assert.equal(resetJson.effective.toolLoading, "lazy");
+      assert.match(resetJson.appliedToolLoadingNote, /Applied 'lazy' mode \(profile='full'\)/);
 
       const fullMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8"));
       assert.equal(fullMcp.mcpServers.fast.args.includes("--tools"), false);
-      assert.equal(Object.keys(fullMcp.mcpServers.fast.tools).length, 5);
+      assert.equal(fullMcp.mcpServers.fast.tools, undefined);
       const fullDocJson = JSON.parse(
         execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
           env,
@@ -2777,7 +2817,7 @@ describe("installer", () => {
       });
       assert.match(
         envDocText,
-        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\) \[env: AGY_FAST_PROFILE\]/,
+        /Tool loading: lazy \(0\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\) \[env: AGY_FAST_PROFILE\]/,
       );
       assert.match(
         envDocText,
@@ -2826,7 +2866,7 @@ describe("installer", () => {
       const agySnippet = JSON.parse(
         execFileSync(
           process.execPath,
-          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--profile=minimal"],
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--host", "antigravity", "--profile=minimal", "--tool-loading=eager"],
           { env, encoding: "utf8" },
         ),
       );
@@ -2904,7 +2944,7 @@ describe("installer", () => {
       assert.doesNotMatch(linkDocText, /5\/5 tools eager in mcp_config\.json; profile=readonly\)/);
       assert.match(
         linkDocText,
-        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\)/,
+        /Tool loading: lazy \(0\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\)/,
       );
       assert.match(
         linkDocText,
@@ -2935,7 +2975,7 @@ describe("installer", () => {
       );
       assert.match(
         linkEnvDocText,
-        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=minimal, mcp_config\.json=full\) \[env: AGY_FAST_PROFILE\]/,
+        /Tool loading: lazy \(0\/5 tools eager in mcp_config\.json; profile=minimal, mcp_config\.json=full\) \[env: AGY_FAST_PROFILE\]/,
       );
       assert.match(
         linkEnvDocText,
@@ -2967,7 +3007,7 @@ describe("installer", () => {
       );
       assert.match(
         gitCloneDocText,
-        /Tool loading: eager \(5\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\)/,
+        /Tool loading: lazy \(0\/5 tools eager in mcp_config\.json; profile=readonly, mcp_config\.json=full\)/,
       );
       assert.match(
         gitCloneDocText,

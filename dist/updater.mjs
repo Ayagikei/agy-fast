@@ -3,21 +3,79 @@
 
 
 // src/updater.ts
-import path3 from "node:path";
+import { existsSync, realpathSync as realpathSync2 } from "node:fs";
+import path4 from "node:path";
+
+// src/utils/node-runtime.ts
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+function resolvePinnedNodePath(env = process.env) {
+  const isSupportedNode = (candidate) => {
+    if (!path.isAbsolute(candidate)) return false;
+    const probe = spawnSync(candidate, ["--version"], { encoding: "utf8" });
+    return probe.status === 0 && Number(/^v(\d+)\./.exec(probe.stdout)?.[1]) >= 20;
+  };
+  const override = env.AGY_FAST_NODE_PATH?.trim();
+  if (override === "node") return override;
+  if (override) {
+    if (isSupportedNode(override)) return override;
+    throw new Error("AGY_FAST_NODE_PATH must be 'node' or an absolute Node >=20 executable");
+  }
+  const real = fs.realpathSync(process.execPath);
+  const volatile = (p) => p.startsWith(os.tmpdir() + path.sep) || /[/\\]fnm_multishells[/\\]/.test(p);
+  const candidates = [
+    "/opt/homebrew/bin/node",
+    "/opt/homebrew/opt/node@24/bin/node",
+    "/usr/local/bin/node",
+    process.execPath,
+    ...(env.PATH || "").split(path.delimiter).filter((dir) => path.isAbsolute(dir)).map((dir) => path.join(dir, process.platform === "win32" ? "node.exe" : "node"))
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!volatile(candidate) && fs.realpathSync(candidate) === real) return candidate;
+    } catch {
+    }
+  }
+  if (!volatile(real)) return real;
+  return candidates.find((p) => !volatile(p) && isSupportedNode(p)) ?? real;
+}
+function pinSessionStart(hooks, node) {
+  const hook = hooks?.["agy-fast-snapshot"]?.SessionStart?.[0];
+  const command = hook?.command;
+  if (!hook || typeof command !== "string" || process.platform === "win32") return false;
+  const marker = '; exec "$n" -e ';
+  const loader = command.startsWith("node -e ") ? command.slice(8) : command.startsWith("n=") && command.includes(marker) ? command.slice(command.lastIndexOf(marker) + marker.length) : null;
+  if (!loader) return false;
+  const pinned = node === "node" ? "" : node.replaceAll("'", "'\\''");
+  const wrapped = [
+    `n='${pinned}'`,
+    'if [ ! -x "$n" ]; then n=$(command -v node); fi',
+    'for p in /opt/homebrew/bin/node /opt/homebrew/opt/node@24/bin/node /usr/local/bin/node; do [ -x "$n" ] && break; [ ! -x "$p" ] || n=$p; done',
+    'if [ ! -x "$n" ]; then v=$(for p in "$HOME"/.nvm/versions/node/*/bin/node; do [ -x "$p" ] || continue; v=${p%/bin/node}; printf "%s\\n" "${v##*/}"; done | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1); n="$HOME/.nvm/versions/node/$v/bin/node"; fi',
+    '[ -x "$n" ] || { printf "{}"; exit 0; }'
+  ].join("; ") + marker + loader;
+  if (command === wrapped) return false;
+  hook.command = wrapped;
+  return true;
+}
+
+// src/updater.ts
 import { fileURLToPath } from "node:url";
 
 // src/utils/updater-core.ts
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
-import { promises as fs2, realpathSync } from "node:fs";
-import os2 from "node:os";
-import path2 from "node:path";
+import { promises as fs3, realpathSync } from "node:fs";
+import os3 from "node:os";
+import path3 from "node:path";
 
 // src/utils/exec-utils.ts
-import { spawn, spawnSync } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { spawn, spawnSync as spawnSync2 } from "node:child_process";
+import fs2 from "node:fs";
+import os2 from "node:os";
+import path2 from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var WINDOWS_CODEPAGE_LABELS = {
   866: "ibm866",
@@ -69,7 +127,7 @@ function getWindowsSystem32Binary(name) {
   const systemRoot = process.env.SystemRoot || process.env.WINDIR || "";
   if (systemRoot) {
     return {
-      bin: path.join(systemRoot, "System32", name),
+      bin: path2.join(systemRoot, "System32", name),
       cwd: systemRoot
     };
   }
@@ -81,7 +139,7 @@ function getWindowsFallbackEncoding() {
   }
   try {
     const { bin: chcpBin, cwd } = getWindowsSystem32Binary("chcp.com");
-    const res = spawnSync(chcpBin, [], {
+    const res = spawnSync2(chcpBin, [], {
       cwd,
       encoding: "latin1",
       timeout: 1500,
@@ -215,9 +273,9 @@ function getHomeDirSafe(env = process.env, platform = process.platform) {
   try {
     if (platform === "win32") {
       const driveHome = env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : "";
-      return env.USERPROFILE || driveHome || env.HOME || os.homedir();
+      return env.USERPROFILE || driveHome || env.HOME || os2.homedir();
     }
-    return env.HOME || env.USERPROFILE || os.homedir();
+    return env.HOME || env.USERPROFILE || os2.homedir();
   } catch {
     return "";
   }
@@ -256,7 +314,7 @@ function buildEnrichedPath(env = process.env, platform = process.platform) {
   const compareNorm = (p) => {
     const cleaned = p.trim().replace(/^"+|"+$/g, "").trim();
     if (!cleaned) return "";
-    return platform === "win32" || platform === "darwin" ? path.resolve(cleaned).toLowerCase() : path.resolve(cleaned);
+    return platform === "win32" || platform === "darwin" ? path2.resolve(cleaned).toLowerCase() : path2.resolve(cleaned);
   };
   const seen = new Set(existing.map(compareNorm).filter(Boolean));
   const result = [...existing];
@@ -265,20 +323,20 @@ function buildEnrichedPath(env = process.env, platform = process.platform) {
     const norm = compareNorm(dir);
     if (!norm || seen.has(norm)) return;
     try {
-      if (!fs.statSync(dir).isDirectory()) return;
+      if (!fs2.statSync(dir).isDirectory()) return;
     } catch {
       return;
     }
     seen.add(norm);
     result.push(dir);
   };
-  addDir(path.dirname(process.execPath));
+  addDir(path2.dirname(process.execPath));
   if (platform !== "win32") {
     for (const stdDir of [
-      home ? path.join(home, ".local", "bin") : "",
-      home ? path.join(home, ".cargo", "bin") : "",
-      home ? path.join(home, ".volta", "bin") : "",
-      home ? path.join(home, ".bun", "bin") : "",
+      home ? path2.join(home, ".local", "bin") : "",
+      home ? path2.join(home, ".cargo", "bin") : "",
+      home ? path2.join(home, ".volta", "bin") : "",
+      home ? path2.join(home, ".bun", "bin") : "",
       "/opt/homebrew/bin",
       "/opt/homebrew/sbin",
       "/usr/local/bin"
@@ -453,7 +511,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
 }
 
 // src/utils/updater-core.ts
-var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+var DEFAULT_REPO_URL = "https://github.com/Ayagikei/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
 var UPDATER_RUNTIME_FILES = [
@@ -509,19 +567,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os2.homedir();
+    return os3.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os2.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os3.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path2.resolve(targetPath);
+  const resolved = path3.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path2.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path3.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -529,24 +587,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path2.dirname(cur);
+      const parent = path3.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path2.basename(cur));
+      tail.push(path3.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path2.resolve(canonical);
+  const normalized = path3.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path2.resolve(custom) : path2.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path3.resolve(custom) : path3.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path2.join(
+    const defaultGlobalPluginDir = path3.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -557,14 +615,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path2.join(cacheDir, "installs", installKey);
+      stateDir = path3.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path2.join(stateDir, "update-state.json"),
-    configFile: path2.join(cacheDir, "config.json"),
-    lockFile: path2.join(stateDir, "update.lock")
+    stateFile: path3.join(stateDir, "update-state.json"),
+    configFile: path3.join(cacheDir, "config.json"),
+    lockFile: path3.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -775,10 +833,10 @@ async function verifyStagedChecksums(stagingDir, checksumsText, expected) {
     if (!SHA256_HEX_RE.test(expectedHex)) {
       return { ok: false, verifiedCount, reason: `Invalid SHA-256 digest for ${relPath}` };
     }
-    const fullPath = path2.join(stagingDir, relPath);
+    const fullPath = path3.join(stagingDir, relPath);
     let buf;
     try {
-      buf = await fs2.readFile(fullPath);
+      buf = await fs3.readFile(fullPath);
     } catch {
       return {
         ok: false,
@@ -894,7 +952,7 @@ function parseUpdateChannel(raw) {
 }
 async function readJsonFile(filePath) {
   try {
-    const raw = await fs2.readFile(filePath, "utf8");
+    const raw = await fs3.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
@@ -905,17 +963,17 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs2.mkdir(path2.dirname(filePath), { recursive: true });
+  await fs3.mkdir(path3.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs2.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
+  await fs3.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
   try {
-    await fs2.rename(tmpPath, filePath);
+    await fs3.rename(tmpPath, filePath);
   } catch {
     try {
-      await fs2.copyFile(tmpPath, filePath);
+      await fs3.copyFile(tmpPath, filePath);
     } finally {
-      await fs2.rm(tmpPath, { force: true }).catch(() => {
+      await fs3.rm(tmpPath, { force: true }).catch(() => {
       });
     }
   }
@@ -975,8 +1033,8 @@ function parseToolProfile(raw) {
   if (v === "full" || v === "readonly" || v === "minimal") return v;
   return null;
 }
-async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full") {
-  const mcpPath = path2.join(pluginDir, "mcp_config.json");
+async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", env = process.env) {
+  const mcpPath = path3.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile(mcpPath);
   if (!cfg) return false;
   const servers = cfg.mcpServers;
@@ -988,6 +1046,11 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full") {
     return false;
   }
   const fastObj = fast;
+  const node = resolvePinnedNodePath(env);
+  fastObj.command = node;
+  const hookPath = path3.join(pluginDir, "hooks.json");
+  const hooks = await readJsonFile(hookPath);
+  if (hooks && pinSessionStart(hooks, node)) await writeJsonAtomically(hookPath, hooks);
   const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
   if (Array.isArray(fastObj.args)) {
     const cleanedArgs = [];
@@ -1032,7 +1095,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const channel = envChan ?? cfgChan ?? "release";
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
-  const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
+  const toolLoading = envToolLoading ?? cfgToolLoading ?? "lazy";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
@@ -1049,7 +1112,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path2.join(pluginDir, "plugin.json")
+    path3.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -1058,23 +1121,23 @@ async function readInstalledVersion(pluginDir) {
 }
 async function pathExists(p) {
   try {
-    await fs2.access(p);
+    await fs3.access(p);
     return true;
   } catch {
     return false;
   }
 }
 async function detectInstallKind(pluginDir) {
-  const resolved = path2.resolve(pluginDir);
+  const resolved = path3.resolve(pluginDir);
   try {
-    const lst = await fs2.lstat(resolved);
+    const lst = await fs3.lstat(resolved);
     if (lst.isSymbolicLink()) return "symlink";
   } catch {
     return "copied";
   }
-  const norm = resolved.split(path2.sep).join("/").toLowerCase();
+  const norm = resolved.split(path3.sep).join("/").toLowerCase();
   const isPluginInstallDir = norm.endsWith("/plugins/agy-fast") || norm.includes("/plugins/agy-fast/");
-  const hasGit = await pathExists(path2.join(resolved, ".git"));
+  const hasGit = await pathExists(path3.join(resolved, ".git"));
   if (hasGit) {
     const statusRes = await execBinaryAsync("git", ["status", "--porcelain"], {
       cwd: resolved,
@@ -1089,7 +1152,7 @@ async function detectInstallKind(pluginDir) {
     }
     return "git-clone";
   }
-  if (!isPluginInstallDir && await pathExists(path2.join(resolved, "src"))) {
+  if (!isPluginInstallDir && await pathExists(path3.join(resolved, "src"))) {
     return "dev-source";
   }
   return "copied";
@@ -1169,7 +1232,7 @@ async function fetchLatestRemoteVersion(opts) {
     const tagsRes = await execBinaryAsync(
       "git",
       ["ls-remote", "--tags", "--", safeRepoUrl],
-      { cwd: os2.tmpdir(), timeoutMs, env: gitEnv }
+      { cwd: os3.tmpdir(), timeoutMs, env: gitEnv }
     );
     if (!tagsRes.error && !tagsRes.timedOut && tagsRes.exitCode === 0) {
       const latest = pickLatestSemverTag(tagsRes.stdout);
@@ -1279,7 +1342,7 @@ async function fetchLatestRemoteVersion(opts) {
     const headRes = await execBinaryAsync(
       "git",
       ["ls-remote", "--", safeRepoUrl, "refs/heads/main", "HEAD"],
-      { cwd: os2.tmpdir(), timeoutMs, env: gitEnv }
+      { cwd: os3.tmpdir(), timeoutMs, env: gitEnv }
     );
     if (!headRes.error && !headRes.timedOut && headRes.exitCode === 0) {
       const entries = headRes.stdout.trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/)).filter((parts) => parts.length >= 2 && Boolean(parts[0]));
@@ -1332,17 +1395,17 @@ async function fetchLatestRemoteVersion(opts) {
 }
 async function verifyStagedPlugin(stagingDir) {
   for (const rel of UPDATER_RUNTIME_FILES) {
-    if (!await pathExists(path2.join(stagingDir, rel))) {
+    if (!await pathExists(path3.join(stagingDir, rel))) {
       return { ok: false, version: "0.0.0", reason: `Missing required file: ${rel}` };
     }
   }
   const manifest = await readJsonFile(
-    path2.join(stagingDir, "plugin.json")
+    path3.join(stagingDir, "plugin.json")
   );
   if (!manifest || manifest.name !== "agy-fast" || typeof manifest.version !== "string" || !parseSemver(manifest.version)) {
     return { ok: false, version: "0.0.0", reason: "Invalid staged plugin.json manifest" };
   }
-  const mcpPath = path2.join(stagingDir, "dist", "mcp-server.mjs");
+  const mcpPath = path3.join(stagingDir, "dist", "mcp-server.mjs");
   const cleanMcpEnv = { ...process.env };
   if (process.platform === "win32") {
     for (const key of Object.keys(cleanMcpEnv)) {
@@ -1414,35 +1477,35 @@ ${listMsg}
   return { ok: true, version: manifest.version };
 }
 async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
-  await fs2.mkdir(dstRoot, { recursive: true });
+  await fs3.mkdir(dstRoot, { recursive: true });
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
   const toCopy = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
-    if (await pathExists(path2.join(srcRoot, opt))) {
+    if (await pathExists(path3.join(srcRoot, opt))) {
       toCopy.push(opt);
     }
   }
   toCopy.push("plugin.json");
   let seq = 0;
   for (const rel of toCopy) {
-    const src = path2.join(srcRoot, rel);
-    const dst = path2.join(dstRoot, rel);
-    await fs2.mkdir(path2.dirname(dst), { recursive: true });
+    const src = path3.join(srcRoot, rel);
+    const dst = path3.join(dstRoot, rel);
+    await fs3.mkdir(path3.dirname(dst), { recursive: true });
     const tmp = `${dst}.agy-tmp.${process.pid}.${seq++}`;
     try {
-      await fs2.copyFile(src, tmp);
+      await fs3.copyFile(src, tmp);
     } catch (err) {
-      await fs2.rm(tmp, { force: true }).catch(() => {
+      await fs3.rm(tmp, { force: true }).catch(() => {
       });
       throw err;
     }
     try {
-      await fs2.rename(tmp, dst);
+      await fs3.rename(tmp, dst);
     } catch {
       try {
-        await fs2.copyFile(tmp, dst);
+        await fs3.copyFile(tmp, dst);
       } finally {
-        await fs2.rm(tmp, { force: true }).catch(() => {
+        await fs3.rm(tmp, { force: true }).catch(() => {
         });
       }
     }
@@ -1458,11 +1521,11 @@ function isProcessDead(pid) {
   }
 }
 async function acquireUpdateLock(lockPath) {
-  await fs2.mkdir(path2.dirname(lockPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(lockPath), { recursive: true });
   const token = `${process.pid}-${Date.now()}-${++tmpWriteSeq}-${Math.random().toString(36).slice(2, 10)}`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const handle = await fs2.open(lockPath, "wx");
+      const handle = await fs3.open(lockPath, "wx");
       try {
         await handle.writeFile(
           JSON.stringify({ pid: process.pid, token, createdAt: (/* @__PURE__ */ new Date()).toISOString() }),
@@ -1476,7 +1539,7 @@ async function acquireUpdateLock(lockPath) {
       const code = err?.code;
       if (code !== "EEXIST") return null;
       try {
-        const st = await fs2.stat(lockPath);
+        const st = await fs3.stat(lockPath);
         let stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
         if (!stale) {
           const info = await readJsonFile(lockPath);
@@ -1487,8 +1550,8 @@ async function acquireUpdateLock(lockPath) {
         if (stale) {
           const claimedPath = `${lockPath}.stale.${process.pid}.${++tmpWriteSeq}`;
           try {
-            await fs2.rename(lockPath, claimedPath);
-            await fs2.rm(claimedPath, { force: true }).catch(() => {
+            await fs3.rename(lockPath, claimedPath);
+            await fs3.rm(claimedPath, { force: true }).catch(() => {
             });
           } catch {
           }
@@ -1506,14 +1569,14 @@ async function releaseUpdateLock(lockPath, token) {
   try {
     const info = await readJsonFile(lockPath);
     if (info?.token === token) {
-      await fs2.rm(lockPath, { force: true });
+      await fs3.rm(lockPath, { force: true });
     }
   } catch {
   }
 }
 async function runPluginUpdate(opts) {
   const env = opts.env ?? process.env;
-  const pluginDir = path2.resolve(opts.pluginDir);
+  const pluginDir = path3.resolve(opts.pluginDir);
   const paths = getUpdaterPaths(env, pluginDir);
   const settings = await resolveUpdaterSettings(env);
   const repoUrl = opts.repoUrl?.trim() || settings.repoUrl;
@@ -1644,11 +1707,11 @@ async function runPluginUpdate(opts) {
         message: remote.version ? `Update available: v${currentVersion} -> v${remote.version}${reason ? ` (${reason})` : ""}.` : `Update available on branch '${remote.ref}'${reason ? ` (${reason})` : ""}.`
       };
     }
-    stagingDir = path2.join(
+    stagingDir = path3.join(
       paths.cacheDir,
       `staging-${process.pid}-${Date.now()}`
     );
-    await fs2.mkdir(paths.cacheDir, { recursive: true });
+    await fs3.mkdir(paths.cacheDir, { recursive: true });
     const gitEnv = withNonInteractiveGitEnv(env);
     const safeRepoUrl = validateRepoUrl(repoUrl);
     const cloneArgs = remote.ref === "HEAD" ? [
@@ -1817,7 +1880,8 @@ async function runPluginUpdate(opts) {
       await applyToolLoadingToMcpConfig(
         stagingDir,
         settings.toolLoading,
-        settings.toolProfile
+        settings.toolProfile,
+        env
       );
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
     }
@@ -1878,7 +1942,7 @@ async function runPluginUpdate(opts) {
     };
   } finally {
     if (stagingDir) {
-      await fs2.rm(stagingDir, { recursive: true, force: true }).catch(() => {
+      await fs3.rm(stagingDir, { recursive: true, force: true }).catch(() => {
       });
     }
     await releaseUpdateLock(paths.lockFile, lockToken);
@@ -1925,8 +1989,8 @@ function printUpdaterHelp() {
 }
 function parseCliArgs(argv) {
   const args = argv.slice(2);
-  const defaultPluginDir = path3.resolve(
-    path3.dirname(fileURLToPath(import.meta.url)),
+  const defaultPluginDir = path4.resolve(
+    path4.dirname(fileURLToPath(import.meta.url)),
     ".."
   );
   let pluginDir = defaultPluginDir;
@@ -1963,7 +2027,7 @@ function parseCliArgs(argv) {
       i = nextIdx;
     } else if (matchFlag(a, "--plugin-dir")) {
       const { value, nextIdx } = consumeFlagValue(args, i, "--plugin-dir");
-      pluginDir = path3.resolve(value);
+      pluginDir = path4.resolve(value);
       i = nextIdx;
     } else if (matchFlag(a, "--channel")) {
       const { value, nextIdx } = consumeFlagValue(args, i, "--channel");
@@ -2051,18 +2115,24 @@ async function main() {
     process.exitCode = 1;
   }
 }
-main().catch((err) => {
-  if (!process.argv.includes("--background")) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (process.argv.includes("--json")) {
-      process.stdout.write(
-        `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync2(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    if (!process.argv.includes("--background")) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (process.argv.includes("--json")) {
+        process.stdout.write(
+          `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}
 `
-      );
-    } else {
-      process.stderr.write(`Error: ${errMsg}
+        );
+      } else {
+        process.stderr.write(`Error: ${errMsg}
 `);
+      }
+      process.exitCode = 1;
     }
-    process.exitCode = 1;
-  }
-});
+  });
+}
+export {
+  pinSessionStart,
+  resolvePinnedNodePath
+};

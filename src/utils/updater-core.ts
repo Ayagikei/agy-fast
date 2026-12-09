@@ -1,3 +1,4 @@
+import { pinSessionStart, resolvePinnedNodePath } from "./node-runtime.js";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { promises as fs, realpathSync } from "node:fs";
@@ -5,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 
-export const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
-export const DEFAULT_GITHUB_SLUG = "INK-Q/agy-fast";
+export const DEFAULT_REPO_URL = "https://github.com/Ayagikei/agy-fast.git";
+export const DEFAULT_GITHUB_SLUG = "Ayagikei/agy-fast";
 export const DEFAULT_CHECK_INTERVAL_HOURS = 4;
 export const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -799,6 +800,7 @@ export async function applyToolLoadingToMcpConfig(
   pluginDir: string,
   mode: ToolLoadingMode,
   profile: ToolProfile = "full",
+  env = process.env,
 ): Promise<boolean> {
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile<Record<string, unknown>>(mcpPath);
@@ -812,6 +814,11 @@ export async function applyToolLoadingToMcpConfig(
     return false;
   }
   const fastObj = fast as Record<string, unknown>;
+  const node = resolvePinnedNodePath(env);
+  fastObj.command = node;
+  const hookPath = path.join(pluginDir, "hooks.json");
+  const hooks = await readJsonFile<Record<string, unknown>>(hookPath);
+  if (hooks && pinSessionStart(hooks, node)) await writeJsonAtomically(hookPath, hooks);
   const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
 
   if (Array.isArray(fastObj.args)) {
@@ -869,7 +876,7 @@ export async function resolveUpdaterSettings(
 
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
-  const toolLoading: ToolLoadingMode = envToolLoading ?? cfgToolLoading ?? "eager";
+  const toolLoading: ToolLoadingMode = envToolLoading ?? cfgToolLoading ?? "lazy";
 
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
@@ -1951,6 +1958,7 @@ export async function runPluginUpdate(
         stagingDir,
         settings.toolLoading,
         settings.toolProfile,
+        env,
       );
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
     }

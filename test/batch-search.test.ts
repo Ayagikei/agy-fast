@@ -1856,15 +1856,15 @@ describe("batch_search", () => {
       assert.equal(nodeCapRes.isError, false);
       assert.match(nodeCapRes.text, /scan budget reached/);
 
-      // 4. contextLines up to 20 works and 21 clamps cleanly to 20 in both rg and Node fallback
+      // 4. contextLines up to 20 works and 25 clamps cleanly to 20 in both rg and Node fallback
       for (const forceNodeFallback of [false, true]) {
         const ctxRes = await runBatchSearch(
           {
             cwd: budgetDir,
             queries: [
-              { type: "text", pattern: "CONTEXT_TARGET_LINE", path: "ctx.ts", contextLines: 10 },
+              { type: "text", pattern: "CONTEXT_TARGET_LINE", cwd: "ctx.ts", path: "", contextLines: 10 },
               { type: "text", pattern: "CONTEXT20_TARGET_LINE", path: "ctx20.ts", contextLines: 20 },
-              { type: "text", pattern: "CONTEXT20_TARGET_LINE", path: "ctx20.ts", contextLines: 21 },
+              { type: "text", pattern: "CONTEXT20_TARGET_LINE", path: "ctx20.ts", cwd: "ctx.ts", contextLines: 25 },
             ],
           },
           { forceNodeFallback },
@@ -1881,7 +1881,7 @@ describe("batch_search", () => {
         assert.match(sections[1]!, /46- \/\/ ctx20 line 46/);
         assert.doesNotMatch(sections[1]!, /5- \/\/ ctx20 line 5/);
         assert.doesNotMatch(sections[1]!, /47- \/\/ ctx20 line 47/);
-        // contextLines: 21 clamps cleanly to 20
+        // contextLines: 25 clamps cleanly to 20
         assert.match(sections[2]!, /6- \/\/ ctx20 line 6/);
         assert.match(sections[2]!, /26: const CONTEXT20_TARGET_LINE = true;/);
         assert.match(sections[2]!, /46- \/\/ ctx20 line 46/);
@@ -2228,6 +2228,9 @@ describe("batch_search", () => {
         ".pytest_cache/.env": "SECRET_PARITY=from_pytest\n",
         "src/.env": "SECRET_PARITY=from_src\n",
       };
+      for (const dir of ["DerivedData", "Pods", ".swiftpm", ".kotlin", ".cxx", "xcuserdata"]) {
+        files[dir + "/.env"] = "SECRET_PARITY=build-noise\n";
+      }
       for (const [rel, content] of Object.entries(files)) {
         const abs = path.join(hiddenDir, rel);
         await fs.mkdir(path.dirname(abs), { recursive: true });
@@ -2256,6 +2259,7 @@ describe("batch_search", () => {
       // Q2: `glob: "**/.env"` finds `.github/.env` and `src/.env` without leaking `.cache`/`.idea`/`.pytest_cache`
       assert.match(secs[1]!, /\.github\/\.env/);
       assert.match(secs[1]!, /src\/\.env/);
+      assert.doesNotMatch(secs[1]!, /build-noise/);
       assert.doesNotMatch(secs[1]!, /\.cache\/\.env/);
       assert.doesNotMatch(secs[1]!, /\.idea\/\.env/);
       assert.doesNotMatch(secs[1]!, /\.pytest_cache\/\.env/);

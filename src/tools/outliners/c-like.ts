@@ -210,6 +210,7 @@ function findCLikeBlockEnd(
   startIdx: number,
   startFromLineIdx = startIdx,
   startFromCol = 0,
+  allowBodylessType = false,
 ): { endLine: number; hasBrace: boolean; closeLineCode: string } {
   const state = createCLikeScanState();
   let braceDepth = 0;
@@ -222,6 +223,10 @@ function findCLikeBlockEnd(
     const scan = scanCLikeLine(rawLine, state);
     if (scan.isPreprocessor) continue;
 
+    if (allowBodylessType && !seenOpen && parenDepth === 0 && i > startIdx &&
+        /^\s*(?:@|(?:\w+\s+)*(?:class|interface|object|fun|val|var|typealias)\b)/.test(scan.code)) {
+      return { endLine: i, hasBrace: false, closeLineCode: "" };
+    }
     if (scan.openBrace > 0) seenOpen = true;
     braceDepth += scan.openBrace - scan.closeBrace;
     parenDepth = Math.max(0, parenDepth + scan.openParen - scan.closeParen);
@@ -699,7 +704,7 @@ function matchCLikeCallableHeader(
 }
 
 const KW_FUNC_PREFIX_RE =
-  /^\s*(?:(?:public|private|protected|internal|fileprivate|open|static|final|override|virtual|inline|noinline|crossinline|tailrec|operator|infix|external|actual|expect|abstract|async|suspend|mutating|nonmutating|nonisolated)\s+)*(?:fun|func)\s+/;
+  /^\s*(?:(?:public|private|protected|internal|fileprivate|open|static|final|override|virtual|inline|noinline|crossinline|tailrec|operator|infix|external|actual|expect|abstract|async|suspend|mutating|nonmutating|nonisolated|class)\s+)*(?:fun|func)\s+/;
 
 /**
  * Match Kotlin `fun` (including `fun <T> identity(...)` and extension `fun Type.name(...)`)
@@ -902,7 +907,7 @@ export function extractCLikeSymbols(
   const typedefBlockRe =
     /^\s*typedef\s+(struct|enum|union)(?:\s+([A-Za-z_]\w*))?\s*\{/;
   const typeRe =
-    /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|protocol)\s+([A-Za-z_]\w*))/;
+    /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|value|inline|annotation|expect|actual|inner|indirect)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(?:fun\s+(?=interface\b))?(class|interface|struct|protocol|actor)\s+([A-Za-z_]\w*))/;
   const bareForwardDeclRe = /^\s*(?:class|struct)\s+[A-Za-z_]\w*\s*;/;
 
   const activeContainers: Array<{
@@ -1068,12 +1073,15 @@ export function extractCLikeSymbols(
     }
 
     // 4. `class` / `struct` / `enum` / `interface` / `record` / `protocol`
-    const tm = typeRe.exec(code);
-    const typeKind = tm?.[1] || tm?.[3] || tm?.[5];
-    const typeName = tm?.[2] || tm?.[4] || tm?.[6];
+    const tm = dialect === "swift" && KW_FUNC_PREFIX_RE.test(code) ? null : typeRe.exec(code);
+    const obj = dialect === "kotlin" && /^\s*(?:(?:public|private|protected|internal|actual|expect|data)\s+)*(?:(companion)\s+object\b(?:\s+([A-Za-z_]\w*))?|object\s+([A-Za-z_]\w*))/.exec(code);
+    const ext = dialect === "swift" && /^\s*(?:(?:public|private|internal|fileprivate|package)\s+)*extension\s+([A-Za-z_][\w.]*)/.exec(code);
+    const tmKind = tm?.[1] || tm?.[3] || (tm?.[5] === "actor" && dialect !== "swift" ? undefined : tm?.[5]);
+    const typeKind = obj ? "object" : ext ? "extension" : tmKind;
+    const typeName = obj ? [obj[1], obj[2] || obj[3]].filter(Boolean).join(" ") : ext ? ext[1] : tmKind ? tm?.[2] || tm?.[4] || tm?.[6] : undefined;
     if (typeKind && typeName) {
       pendingTemplateStartLine = null;
-      const blk = findCLikeBlockEnd(lines, i);
+      const blk = findCLikeBlockEnd(lines, i, i, 0, dialect === "kotlin");
       symbols.push({
         kind: typeKind,
         name: typeName,
@@ -1092,7 +1100,11 @@ export function extractCLikeSymbols(
     }
 
     // 5. Kotlin `fun` / Swift `func`
-    const kwFunc = matchCLikeKwFuncHeader(code);
+    const lifecycle = dialect === "swift" && inTypeScope &&
+      /^\s*(?:(?:public|private|internal|fileprivate|required|convenience|override)\s+)*(init(?=[?!]?\s*\()|deinit\b)/.exec(code);
+    const kwFunc = lifecycle
+      ? { name: lifecycle[1]!, afterNameCol: lifecycle[0].length }
+      : matchCLikeKwFuncHeader(code);
     if (kwFunc) {
       pendingTemplateStartLine = null;
       const blk = findCLikeKwFuncEnd(

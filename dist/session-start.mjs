@@ -818,6 +818,12 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   "node_modules",
   "dist",
   "build",
+  "DerivedData",
+  "Pods",
+  ".swiftpm",
+  ".kotlin",
+  ".cxx",
+  "xcuserdata",
   "out",
   "target",
   ".next",
@@ -2200,7 +2206,7 @@ import { spawn as spawn2 } from "node:child_process";
 import { promises as fs4, realpathSync } from "node:fs";
 import os5 from "node:os";
 import path5 from "node:path";
-var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+var DEFAULT_REPO_URL = "https://github.com/Ayagikei/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
 function getHomeDir(env = process.env, platform = process.platform) {
@@ -2377,7 +2383,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const channel = envChan ?? cfgChan ?? "release";
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
-  const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
+  const toolLoading = envToolLoading ?? cfgToolLoading ?? "lazy";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";

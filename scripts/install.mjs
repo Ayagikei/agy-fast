@@ -42,7 +42,7 @@ const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
 const SPILL_ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
 const STAGING_DIR_RE = /^staging-\d+-\d+$/;
-const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+const DEFAULT_REPO_URL = "https://github.com/Ayagikei/agy-fast.git";
 const DEFAULT_CHECK_INTERVAL_HOURS = 4;
 const CONTROL_CHAR_RE = /[\0\r\n]/;
 const REPO_RESET_TOKENS = new Set(["default", "none", "clear", "reset"]);
@@ -466,7 +466,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     channel: envChannel || savedChannel || "release",
     repoUrl: envRepoUrl || savedRepoUrl || DEFAULT_REPO_URL,
     editsFormat: envEditsFormat || savedEditsFormat || "auto",
-    toolLoading: envToolLoading || savedToolLoading || "eager",
+    toolLoading: envToolLoading || savedToolLoading || "lazy",
     toolProfile: envToolProfile || savedToolProfile || "full",
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
   };
@@ -1066,7 +1066,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --repo <url|default>          Override git repository URL ('default'/'none'/'clear'/'reset' resets in config; one-shot on update)
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
-  --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
+  --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default lazy)
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
@@ -1892,11 +1892,11 @@ async function removeTargetPath(targetPath, stat, { quiet = false } = {}) {
   await fs.rm(targetPath, { force: true });
 }
 
-async function verifyMcpServerLive(mcpScriptPath, extraArgs = []) {
+async function verifyMcpServerLive(mcpScriptPath, extraArgs, nodeCommand) {
   const cleanMcpEnv = { ...process.env };
   delete cleanMcpEnv.AGY_FAST_TOOLS;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [mcpScriptPath, ...extraArgs], {
+    const child = spawn(nodeCommand, [mcpScriptPath, ...extraArgs], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: cleanMcpEnv,
@@ -2125,7 +2125,7 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   if (fromEnv) return fromEnv;
   const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
   const cfg = (await readJsonSafe(cfgPath)) || {};
-  return parseToolLoadingValue(cfg.toolLoading) || "eager";
+  return parseToolLoadingValue(cfg.toolLoading) || "lazy";
 }
 
 async function resolveEffectiveToolProfile(explicitOverride = "") {
@@ -2200,6 +2200,20 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "ful
   if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
     return { applied: false, reason: "invalid-mcp-config" };
   }
+  // Reuse the runtime resolver shipped in the updater, including on upgrades from older file lists.
+  const { pinSessionStart, resolvePinnedNodePath } = await import("../dist/updater.mjs");
+  const node = resolvePinnedNodePath();
+  const changedNode = cfg.mcpServers.fast.command !== node;
+  cfg.mcpServers.fast.command = node;
+  const hookPath = path.join(pluginDir, "hooks.json");
+  const hooks = await readJsonSafe(hookPath);
+  if (pinSessionStart(hooks, node)) {
+    await writeFileAtomically(hookPath, JSON.stringify(hooks, null, 2) + "\n");
+  }
+  if (!mode) {
+    if (changedNode) await writeFileAtomically(mcpPath, JSON.stringify(cfg, null, 2) + "\n");
+    return { applied: true, reason: null };
+  }
   const effectiveProfile = parseToolProfileValue(profile) || "full";
   const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
 
@@ -2231,17 +2245,7 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "ful
     }
     cfg.mcpServers.fast.tools = toolsMap;
   }
-  const tmpPath = `${mcpPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
-  try {
-    await fs.rename(tmpPath, mcpPath);
-  } catch {
-    try {
-      await fs.copyFile(tmpPath, mcpPath);
-    } finally {
-      await fs.rm(tmpPath, { force: true }).catch(() => {});
-    }
-  }
+  await writeFileAtomically(mcpPath, JSON.stringify(cfg, null, 2) + "\n");
   return { applied: true, reason: null, enabledTools };
 }
 
@@ -2708,7 +2712,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
         await applyToolLoadingToCopiedPluginDir(
           isolated.pluginDir,
-          opts.effectiveToolLoading || "eager",
+          opts.effectiveToolLoading || "lazy",
           opts.effectiveToolProfile || "full",
         );
       }
@@ -2735,7 +2739,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
         await applyToolLoadingToCopiedPluginDir(
           isolated.pluginDir,
-          opts.effectiveToolLoading || "eager",
+          opts.effectiveToolLoading || "lazy",
           opts.effectiveToolProfile || "full",
         );
       }
@@ -2755,7 +2759,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
           if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
             await applyToolLoadingToCopiedPluginDir(
               isolated.pluginDir,
-              opts.effectiveToolLoading || "eager",
+              opts.effectiveToolLoading || "lazy",
               opts.effectiveToolProfile || "full",
             );
           }
@@ -3533,6 +3537,15 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const mcpPath = path.join(targetDir, "dist", "mcp-server.mjs");
   const hookPath = path.join(targetDir, "dist", "session-start.mjs");
   const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
+  const configuredNode = installedMcpCfg?.mcpServers?.fast?.command;
+  const nodeCommand = typeof configuredNode === "string" && configuredNode.trim() ? configuredNode : process.execPath;
+  report.nodeCommand = nodeCommand;
+  if (!dstLstat.isSymbolicLink() && !(await pathExists(path.join(targetDir, ".git")))) {
+    if (nodeCommand === "node") report.nodeWarning = "Bare node depends on the host PATH.";
+    else if (path.isAbsolute(nodeCommand) && !(await isExecutableFile(nodeCommand))) {
+      report.nodeWarning = "Pinned Node executable is missing or not executable.";
+    }
+  }
   const { configuredTools, mcpServerArgs } = extractConfiguredMcpTools(installedMcpCfg);
   const mcpConfigTools = configuredTools || EXPECTED_MCP_TOOLS;
   const installedProfile = configuredTools ? inferToolProfileFromList(configuredTools) : "full";
@@ -3542,10 +3555,10 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     if (!mcpStat.isFile()) {
       report.mcpError = `MCP server entrypoint is not a file: ${mcpPath}`;
     } else {
-      mcpCheck = await verifyMcpServerLive(mcpPath, mcpServerArgs);
+      mcpCheck = await verifyMcpServerLive(mcpPath, mcpServerArgs, nodeCommand);
     }
   } catch (err) {
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+    if ((err?.code === "ENOENT" || err?.code === "ENOTDIR") && err?.syscall === "stat") {
       report.mcpError = `Missing MCP server entrypoint: ${mcpPath}`;
     } else {
       report.mcpError = err instanceof Error ? err.message : String(err);
@@ -3772,6 +3785,8 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log("agy-fast health check:");
     console.log(`  - Plugin path : ${targetDir}`);
     console.log(`  - Version     : v${installedVersion}`);
+    console.log(`  - Node command: ${nodeCommand}`);
+    if (report.nodeWarning) console.log(`      Warning: ${report.nodeWarning}`);
     console.log(`  - Node.js     : v${nodeVer} (OK)`);
     console.log(
       `  - ripgrep (rg): ${
@@ -4741,10 +4756,12 @@ async function runUpdate(opts) {
     if (opts.force) updaterArgs.push("--force");
     parsed = invokeUpdaterJson(updaterPath, updaterArgs);
   }
-  if ((opts.toolLoading || opts.toolProfile) && !opts.checkOnly) {
+  if (!opts.checkOnly && (opts.toolLoading || opts.toolProfile)) {
     const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
     const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
     await applyToolLoadingToCopiedPluginDir(resolvedDst, effectiveMode, effectiveProfile);
+  } else if (!opts.checkOnly && parsed.status === "up-to-date") {
+    await applyToolLoadingToCopiedPluginDir(resolvedDst, null);
   }
 
   if (!opts.quiet) {
@@ -5058,7 +5075,7 @@ function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null)
       command: "node",
       args,
     };
-    if (opts.toolLoading !== "lazy") {
+    if ((opts.toolLoading || parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING)) === "eager") {
       const eagerTools = selectedTools ?? EXPECTED_MCP_TOOLS;
       serverCfg.tools = Object.fromEntries(
         eagerTools.map((name) => [name, { eager: true }]),

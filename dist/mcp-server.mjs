@@ -130,6 +130,12 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   "node_modules",
   "dist",
   "build",
+  "DerivedData",
+  "Pods",
+  ".swiftpm",
+  ".kotlin",
+  ".cxx",
+  "xcuserdata",
   "out",
   "target",
   ".next",
@@ -9093,7 +9099,7 @@ function scanCLikeLine(line, state) {
   }
   return { code, codeCols, openBrace, closeBrace, openParen, closeParen, isPreprocessor: false };
 }
-function findCLikeBlockEnd(lines, startIdx, startFromLineIdx = startIdx, startFromCol = 0) {
+function findCLikeBlockEnd(lines, startIdx, startFromLineIdx = startIdx, startFromCol = 0, allowBodylessType = false) {
   const state = createCLikeScanState();
   let braceDepth = 0;
   let parenDepth = 0;
@@ -9103,6 +9109,9 @@ function findCLikeBlockEnd(lines, startIdx, startFromLineIdx = startIdx, startFr
     const rawLine = i === startFromLineIdx ? lines[i].slice(startFromCol) : lines[i];
     const scan = scanCLikeLine(rawLine, state);
     if (scan.isPreprocessor) continue;
+    if (allowBodylessType && !seenOpen && parenDepth === 0 && i > startIdx && /^\s*(?:@|(?:\w+\s+)*(?:class|interface|object|fun|val|var|typealias)\b)/.test(scan.code)) {
+      return { endLine: i, hasBrace: false, closeLineCode: "" };
+    }
     if (scan.openBrace > 0) seenOpen = true;
     braceDepth += scan.openBrace - scan.closeBrace;
     parenDepth = Math.max(0, parenDepth + scan.openParen - scan.closeParen);
@@ -9466,7 +9475,7 @@ function matchCLikeCallableHeader(code, inTypeScope, currentTypeName) {
     isConstructor: rem.length === 0 && (isQualifiedCtor || isInClassCtor)
   };
 }
-var KW_FUNC_PREFIX_RE = /^\s*(?:(?:public|private|protected|internal|fileprivate|open|static|final|override|virtual|inline|noinline|crossinline|tailrec|operator|infix|external|actual|expect|abstract|async|suspend|mutating|nonmutating|nonisolated)\s+)*(?:fun|func)\s+/;
+var KW_FUNC_PREFIX_RE = /^\s*(?:(?:public|private|protected|internal|fileprivate|open|static|final|override|virtual|inline|noinline|crossinline|tailrec|operator|infix|external|actual|expect|abstract|async|suspend|mutating|nonmutating|nonisolated|class)\s+)*(?:fun|func)\s+/;
 function matchCLikeKwFuncHeader(code) {
   const m = KW_FUNC_PREFIX_RE.exec(code);
   if (!m) return null;
@@ -9619,7 +9628,7 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
   const state = createCLikeScanState();
   const namespaceRe = /^\s*(?:inline\s+)?namespace\s+([A-Za-z_][\w:.]*)\s*(\{|;|$)/;
   const typedefBlockRe = /^\s*typedef\s+(struct|enum|union)(?:\s+([A-Za-z_]\w*))?\s*\{/;
-  const typeRe = /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|protocol)\s+([A-Za-z_]\w*))/;
+  const typeRe = /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|value|inline|annotation|expect|actual|inner|indirect)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(?:fun\s+(?=interface\b))?(class|interface|struct|protocol|actor)\s+([A-Za-z_]\w*))/;
   const bareForwardDeclRe = /^\s*(?:class|struct)\s+[A-Za-z_]\w*\s*;/;
   const activeContainers = [];
   let bodyEndLine = -1;
@@ -9747,12 +9756,15 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
       pendingTemplateStartLine = null;
       continue;
     }
-    const tm = typeRe.exec(code);
-    const typeKind = tm?.[1] || tm?.[3] || tm?.[5];
-    const typeName = tm?.[2] || tm?.[4] || tm?.[6];
+    const tm = dialect === "swift" && KW_FUNC_PREFIX_RE.test(code) ? null : typeRe.exec(code);
+    const obj = dialect === "kotlin" && /^\s*(?:(?:public|private|protected|internal|actual|expect|data)\s+)*(?:(companion)\s+object\b(?:\s+([A-Za-z_]\w*))?|object\s+([A-Za-z_]\w*))/.exec(code);
+    const ext = dialect === "swift" && /^\s*(?:(?:public|private|internal|fileprivate|package)\s+)*extension\s+([A-Za-z_][\w.]*)/.exec(code);
+    const tmKind = tm?.[1] || tm?.[3] || (tm?.[5] === "actor" && dialect !== "swift" ? void 0 : tm?.[5]);
+    const typeKind = obj ? "object" : ext ? "extension" : tmKind;
+    const typeName = obj ? [obj[1], obj[2] || obj[3]].filter(Boolean).join(" ") : ext ? ext[1] : tmKind ? tm?.[2] || tm?.[4] || tm?.[6] : void 0;
     if (typeKind && typeName) {
       pendingTemplateStartLine = null;
-      const blk = findCLikeBlockEnd(lines, i);
+      const blk = findCLikeBlockEnd(lines, i, i, 0, dialect === "kotlin");
       symbols.push({
         kind: typeKind,
         name: typeName,
@@ -9769,7 +9781,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
       }
       continue;
     }
-    const kwFunc = matchCLikeKwFuncHeader(code);
+    const lifecycle = dialect === "swift" && inTypeScope && /^\s*(?:(?:public|private|internal|fileprivate|required|convenience|override)\s+)*(init(?=[?!]?\s*\()|deinit\b)/.exec(code);
+    const kwFunc = lifecycle ? { name: lifecycle[1], afterNameCol: lifecycle[0].length } : matchCLikeKwFuncHeader(code);
     if (kwFunc) {
       pendingTemplateStartLine = null;
       const blk = findCLikeKwFuncEnd(
@@ -18223,8 +18236,12 @@ function wrapCustomFitWithPermNote(customFit, permNote) {
   };
 }
 async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
+  const queryPath = query.path !== void 0 && query.path !== "" ? query.path : query.cwd;
+  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${queryPath ? ` (in ${queryPath})` : ""}`;
   try {
+    if (query.cwd !== void 0 && typeof query.cwd !== "string") {
+      throw new Error("Query cwd must be a string");
+    }
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new Error(
         withValidationExample(
@@ -18265,12 +18282,12 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
         )
       );
     }
-    const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
+    const searchRoot = queryPath ? resolvePath(queryPath, baseCwd) : baseCwd;
     let targetStat;
     try {
       targetStat = await fs7.stat(searchRoot);
     } catch {
-      throw new Error(`Path does not exist: ${query.path || baseCwd}`);
+      throw new Error(`Path does not exist: ${queryPath || baseCwd}`);
     }
     if (query.type === "git") {
       const gitCwd = targetStat.isFile() ? path9.dirname(searchRoot) : searchRoot;
@@ -22887,9 +22904,10 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
       if (qObj.path !== void 0 && qObj.path !== null && typeof qObj.path !== "string") {
         return null;
       }
-      const hasExplicitPath = typeof qObj.path === "string" && qObj.path.trim().length > 0;
-      if (hasExplicitPath) {
-        if (!pushTarget(absTargets, qObj.path)) return null;
+      if (qObj.cwd !== void 0 && typeof qObj.cwd !== "string") return null;
+      const queryPath = typeof qObj.path === "string" && qObj.path.trim().length > 0 ? qObj.path : qObj.cwd;
+      if (queryPath) {
+        if (!pushTarget(absTargets, queryPath)) return null;
       } else if (qObj.type === "related") {
         if (!pushTarget(relatedRootTargets, qObj.pattern)) return null;
       } else {
@@ -23625,7 +23643,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search: text, regex, symbol (def-first), related (imports/tests/co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing=true expands fn/class. Absolute cwd if no roots/list. path rel/abs; glob/fileType; skips lockfiles, *.min.*, *.map; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
+        description: "Parallel search. outputMode (not type): content|files_with_matches|count. Query path (alias cwd) rel/abs; absolute cwd if no roots/list. symbol def-first; related imports/tests/co-change; git read-only. enclosing expands fn/class. Skips lockfiles, *.min.*, *.map. Defaults: caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
         inputSchema: {
           type: "object",
           properties: {
@@ -23643,6 +23661,7 @@ function createAgyFastServer(options = {}) {
                   },
                   pattern: { type: "string" },
                   path: { type: "string" },
+                  cwd: { type: "string" },
                   glob: { type: "string" },
                   multiline: { type: "boolean" },
                   outputMode: {
@@ -23652,7 +23671,7 @@ function createAgyFastServer(options = {}) {
                   fileType: { type: "string" },
                   sortBy: { type: "string", enum: ["path", "mtime"] },
                   caseSensitive: { type: "boolean" },
-                  contextLines: { type: "integer", minimum: 0, maximum: 20 },
+                  contextLines: { type: "integer", minimum: 0 },
                   maxResults: { type: "integer", minimum: 1, maximum: 200 },
                   enclosing: { type: "boolean" }
                 },
@@ -23685,7 +23704,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "read_slices",
-        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
+        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/Kotlin/Swift/MD/JSON/YAML; prefer 5-8 medium/large, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
         inputSchema: {
           type: "object",
           properties: {
@@ -23741,7 +23760,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "quick_outline",
-        description: "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, more for small/skeleton, max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800B UTF-8 max.",
+        description: "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/Kotlin/Swift/MD/JSON/YAML; prefer 5-8 medium/large, more for small/skeleton, max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800B UTF-8 max.",
         inputSchema: {
           type: "object",
           properties: {
@@ -23769,7 +23788,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 command or stdout inspection, use run_command). Defaults CI=1 when unset (override with empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        description: `>=2 independent non-interactive tests, builds, lints, or pass/fail checks. For single commands or parallel full-stdout CLI queries, use parallel run_command. Defaults CI=1 when unset (override with empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
         inputSchema: {
           type: "object",
           properties: {

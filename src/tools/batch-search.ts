@@ -51,6 +51,7 @@ export interface SearchQuery {
   type: SearchQueryType;
   pattern: string;
   path?: string;
+  cwd?: string;
   glob?: string;
   fileType?: string;
   multiline?: boolean;
@@ -3178,8 +3179,12 @@ async function executeSingleQuery(
   useRg: boolean,
   budget: QueryBudgetContext,
 ): Promise<ExecutedQuerySection> {
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
+  const queryPath = query.path !== undefined && query.path !== "" ? query.path : query.cwd;
+  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${queryPath ? ` (in ${queryPath})` : ""}`;
   try {
+    if (query.cwd !== undefined && typeof query.cwd !== "string") {
+      throw new Error("Query cwd must be a string");
+    }
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new Error(
         withValidationExample(
@@ -3220,12 +3225,12 @@ async function executeSingleQuery(
         ),
       );
     }
-    const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
+    const searchRoot = queryPath ? resolvePath(queryPath, baseCwd) : baseCwd;
     let targetStat;
     try {
       targetStat = await fs.stat(searchRoot);
     } catch {
-      throw new Error(`Path does not exist: ${query.path || baseCwd}`);
+      throw new Error(`Path does not exist: ${queryPath || baseCwd}`);
     }
 
     if (query.type === "git") {

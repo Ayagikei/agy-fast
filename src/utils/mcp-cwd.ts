@@ -395,9 +395,10 @@ export function inferCwdFromAllAbsoluteToolArgs(
       if (qObj.path !== undefined && qObj.path !== null && typeof qObj.path !== "string") {
         return null;
       }
-      const hasExplicitPath = typeof qObj.path === "string" && qObj.path.trim().length > 0;
-      if (hasExplicitPath) {
-        if (!pushTarget(absTargets, qObj.path)) return null;
+      if (qObj.cwd !== undefined && typeof qObj.cwd !== "string") return null;
+      const queryPath = typeof qObj.path === "string" && qObj.path.trim().length > 0 ? qObj.path : qObj.cwd;
+      if (queryPath) {
+        if (!pushTarget(absTargets, queryPath)) return null;
       } else if (qObj.type === "related") {
         if (!pushTarget(relatedRootTargets, qObj.pattern)) return null;
       } else {

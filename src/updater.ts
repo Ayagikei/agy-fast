@@ -1,4 +1,6 @@
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
+export { resolvePinnedNodePath, pinSessionStart } from "./utils/node-runtime.js";
 import { fileURLToPath } from "node:url";
 import {
   clearSkippedVersion,
@@ -198,16 +200,18 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  if (!process.argv.includes("--background")) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (process.argv.includes("--json")) {
-      process.stdout.write(
-        `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}\n`,
-      );
-    } else {
-      process.stderr.write(`Error: ${errMsg}\n`);
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    if (!process.argv.includes("--background")) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (process.argv.includes("--json")) {
+        process.stdout.write(
+          `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}\n`,
+        );
+      } else {
+        process.stderr.write(`Error: ${errMsg}\n`);
+      }
+      process.exitCode = 1;
     }
-    process.exitCode = 1;
-  }
-});
+  });
+}

@@ -641,11 +641,8 @@ describe("auto-updater", () => {
       "--tools",
       "batch_search,quick_outline,read_slices",
     ]);
-    assert.deepEqual(Object.keys(updatedProfileMcpCfg.mcpServers.fast.tools).sort(), [
-      "batch_search",
-      "quick_outline",
-      "read_slices",
-    ]);
+    assert.equal(updatedProfileMcpCfg.mcpServers.fast.tools, undefined);
+    assert.ok(path.isAbsolute(updatedProfileMcpCfg.mcpServers.fast.command));
   });
 
   it("blocks git option injection in repoUrl, avoids release->main error fallback, and handles verifyStagedPlugin EPIPE/stderr", async () => {

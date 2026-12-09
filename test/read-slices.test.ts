@@ -13,6 +13,28 @@ import {
 describe("read_slices", () => {
   let tmpDir: string;
 
+  it("outlines Kotlin mobile declarations and Swift type and extension methods", () => {
+    const outline = (file: string, lines: string[]) =>
+      extractSymbols(file, lines.join("\n")).map(s => [s.kind, s.name, s.depth].join(":"));
+    assert.deepEqual(outline("Ui.kt", [
+      "data class Row(val id: Int)", "sealed interface State", "@JvmInline value class Id(val raw: Int)",
+      "fun interface Action {", " fun run()", "}", "data object Idle : State",
+      "object Screen {", " @Composable fun Content() {}", " suspend fun refresh() {}", "}",
+      "expect class Platform", "actual class Platform {", " companion object Factory {", "  fun make() {}", " }", "}",
+      "class Other {", " companion object {", "  fun create() {}", " }", "}",
+    ]), ["class:Row:0", "interface:State:0", "class:Id:0", "interface:Action:0", "method:run:1",
+      "object:Idle:0", "object:Screen:0", "method:Content:1", "method:refresh:1", "class:Platform:0",
+      "class:Platform:0", "object:companion Factory:1", "method:make:2", "class:Other:0", "object:companion:1", "method:create:2"]);
+    assert.deepEqual(outline("Ui.swift", [
+      "@MainActor actor CacheManager {", " init() {}", " deinit {}", "}", "protocol Model {}",
+      "struct FooView {}", "extension FooView: View {", " func render() {}", "}",
+      "extension Array where Element: Model {", " func items() {}", "}",
+      "class Factory {", " required init?(id: Int) {}", " convenience init() {}", " class func make() {}", "}",
+    ]), ["actor:CacheManager:0", "method:init:1", "method:deinit:1", "protocol:Model:0", "struct:FooView:0",
+      "extension:FooView:0", "method:render:1", "extension:Array:0", "method:items:1", "class:Factory:0",
+      "method:init:1", "method:init:1", "method:make:1"]);
+  });
+
   before(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-slices-"));
 

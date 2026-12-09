@@ -355,7 +355,7 @@ describe("MCP Stdio Server end-to-end", () => {
 
   it("keeps every serialized tools/list entry <= 1280 UTF-8 bytes in both array and string modes", async () => {
     const MAX_TOOL_SCHEMA_BYTES = 1280;
-    for (const mode of ["array", "string"] as const) {
+    for (const [mode, compat] of [["array", "standard"], ["string", "standard"], ["array", "minimal"], ["string", "minimal"]] as const) {
       const res = await sendMessagesToServer(
         [
           JSON.stringify({
@@ -370,7 +370,7 @@ describe("MCP Stdio Server end-to-end", () => {
           }) + "\n",
           JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n",
         ],
-        { AGY_FAST_EDITS_FORMAT: mode },
+        { AGY_FAST_EDITS_FORMAT: mode, AGY_FAST_SCHEMA_COMPAT: compat },
       );
       assert.equal(res.code, 0);
       assert.equal(res.stderr, "");
@@ -398,9 +398,10 @@ describe("MCP Stdio Server end-to-end", () => {
       ).properties?.queries?.items?.properties;
       assert.deepEqual(
         batchQueryProps?.contextLines,
-        { type: "integer", minimum: 0, maximum: 20 },
-        `batch_search (${mode} mode) must expose contextLines maximum 20 within <= 1280B budget`,
+        compat === "standard" ? { type: "integer", minimum: 0 } : { type: "integer" },
+        `batch_search (${mode} mode) must expose contextLines minimum 0 without a hard maximum within <= 1280B budget`,
       );
+      assert.deepEqual(batchQueryProps?.cwd, { type: "string" });
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
       assert.match(applyTool.description, /Omit line bounds for a unique target/);
@@ -1205,6 +1206,10 @@ describe("MCP Stdio Server end-to-end", () => {
       // 5. Desktop 2.0 Hub WITHOUT roots/list succeeds when ALL target paths are absolute,
       //    including JSON-stringified arrays and apply_edits verify.cwd (treated as a dir, not dirname!).
       const absAppPath = path.join(realWorkspace, "app.ts");
+      for (const alias of [{ cwd: realWorkspace }, { path: "", cwd: realWorkspace }, { path: realWorkspace, cwd: "." }]) {
+        assert.equal(inferCwdFromAllAbsoluteToolArgs("batch_search", { queries: [{ ...alias, type: "text", pattern: "hubApp" }] }), realWorkspace);
+      }
+      assert.equal(inferCwdFromAllAbsoluteToolArgs("batch_search", { queries: [{ path: realWorkspace, cwd: 1 }] }), null);
       assert.equal(
         inferCwdFromAllAbsoluteToolArgs("apply_edits", {
           edits: [{ path: absAppPath, hunks: [] }],
@@ -2692,10 +2697,10 @@ describe("MCP Stdio Server end-to-end", () => {
   it("separates whole-file <=800-line reads from ranged read_file guidance in rules/AGENTS.md (#152)", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
 
-    // 1. Unknown <=800-line files must have their own whole-file row without <=200 slicing
+    // 1. Known <=800-line files must have their own whole-file row without <=200 slicing
     const wholeFileRow = agentsMd
       .split(/\r?\n/)
-      .find((line) => line.startsWith("| `1–2` unknown files `<=800` lines |"));
+      .find((line) => line.startsWith("| `1–2` **known small** files (`<=800` lines) |"));
     assert.ok(wholeFileRow, "Expected dedicated routing row for 1–2 unknown files <=800 lines");
     assert.match(wholeFileRow, /whole file; omit `StartLine`\/`EndLine`/);
     assert.doesNotMatch(wholeFileRow, /<=200/);
@@ -2703,19 +2708,19 @@ describe("MCP Stdio Server end-to-end", () => {
     // 2. Known ranges / >800-line contiguous reads must be in a separate row with pinpoint vs contiguous guidance
     const rangedRow = agentsMd
       .split(/\r?\n/)
-      .find((line) => line.startsWith("| Known ranges") && line.includes("`>800`-line"));
+      .find((line) => line.startsWith("| Known line ranges") && line.includes("`>800`-line"));
     assert.ok(rangedRow, "Expected dedicated routing row for known ranges and >800-line sections");
     assert.match(rangedRow, /`<=200` pinpoint/);
     assert.match(rangedRow, /`400–800` contiguous/);
 
     // 3. Rule 2 and Rule 6 must not tell agents/subagents to slice <=800-line files to <=200 lines
-    assert.match(agentsMd, /use parallel `read_file` \(whole if `<=800` lines, ranged otherwise\)/);
+    assert.match(agentsMd, /unknown-length[^\n]+`quick_outline\(mode: "skeleton"\)` first, then fetch exact ranges/);
     const rule6Line = agentsMd.split(/\r?\n/).find((line) => line.startsWith("6. "));
     assert.ok(rule6Line, "Expected Rule 6 subagent & swarm worker brief line");
     assert.doesNotMatch(rule6Line, /parallel ranged `read_file` \(`<=200` lines\)/);
     assert.match(
       rule6Line,
-      /parallel `read_file` \(whole if `<=800` lines; `<=200` pinpoint \/ `400–800` contiguous\)/,
+      /parallel `read_file` \(whole if known `<=800` lines; ranged otherwise\)/,
     );
   });
 
@@ -2805,7 +2810,7 @@ describe("MCP Stdio Server end-to-end", () => {
       const rc = tools.find((tool) => tool.name === "run_checks")!;
       const bytes = Buffer.byteLength(JSON.stringify(rc), "utf8");
       assert.ok(bytes <= MAX_TOOL_SCHEMA_BYTES, `run_checks (${compat}) is ${bytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
-      assert.match(rc.description, /for 1 command or stdout inspection, use run_command/);
+      assert.match(rc.description, /single commands or parallel full-stdout CLI queries, use parallel run_command/i);
       assert.match(rc.description, /use 'full' ONLY to inspect passing \(exit-0\) warnings/);
     }
   });
