@@ -875,7 +875,32 @@ function findCLikeKwFuncEnd(
         return { endLine: i + 1, hasBrace: false };
       }
       // Kotlin single-expression function `fun add(a: Int, b: Int): Int = a + b`
+      // or braced expression body `fun load() = withContext(Dispatchers.IO) { ... }`
       if (ch === "=" && next !== "=" && next !== ">" && (c === startCol || !/[!=<>]/.test(code[c - 1]!))) {
+        for (let k = c + 1; k < code.length; k++) {
+          if (code[k] === "{") {
+            const blk = findCLikeBlockEnd(lines, startIdx, i, codeCols[k]!);
+            return { endLine: blk.endLine, hasBrace: blk.hasBrace };
+          }
+        }
+        const rhsAfterEq = code.slice(c + 1).trim();
+        if (!rhsAfterEq) {
+          const nextState = { ...state };
+          const scanLimit = Math.min(limit, i + 4);
+          for (let j = i + 1; j < scanLimit; j++) {
+            const nextScan = scanCLikeLine(lines[j]!, nextState);
+            const nextTrim = nextScan.code.trim();
+            if (!nextTrim) continue;
+            const bracePos = nextScan.code.indexOf("{");
+            if (bracePos >= 0) {
+              const blk = findCLikeBlockEnd(lines, startIdx, j, nextScan.codeCols[bracePos]!);
+              return { endLine: blk.endLine, hasBrace: blk.hasBrace };
+            }
+            if (!nextTrim.endsWith("(") && !nextTrim.endsWith(",")) {
+              return { endLine: j + 1, hasBrace: false };
+            }
+          }
+        }
         return { endLine: i + 1, hasBrace: false };
       }
       if (!isSpaceCode(code.charCodeAt(c))) {
@@ -1128,7 +1153,13 @@ export function extractCLikeSymbols(
     }
 
     // 6. C / C++ / C# / Java function, method, constructor, destructor definitions
-    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName);
+    // (Kotlin and Swift declare all functions via `fun`/`func`/`init`/`deinit` in step 5;
+    // skipping C-style matching prevents trailing-lambda calls like `logger.w(e) { ... }` from
+    // being misclassified as methods.)
+    const cm =
+      dialect !== "kotlin" && dialect !== "swift"
+        ? matchCLikeCallableHeader(code, inTypeScope, currentTypeName)
+        : null;
     if (cm) {
       const allowCxxInitList = dialect === "c-cpp" && cm.isConstructor;
       const endLine = findCLikeCallableBodyEnd(

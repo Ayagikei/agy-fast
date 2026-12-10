@@ -64,7 +64,15 @@ const SKELETON_TYPE_KINDS = new Set([
   "union",
 ]);
 
-const SKELETON_CONTAINER_KINDS = new Set(["class", "impl", "namespace", "mod"]);
+const SKELETON_CONTAINER_KINDS = new Set([
+  "class",
+  "impl",
+  "namespace",
+  "mod",
+  "object",
+  "actor",
+  "extension",
+]);
 
 function skeletonBraceLang(lang: SkeletonLang): BraceLang {
   return lang === "ts" ? "js" : lang === "go" ? "go" : lang === "rust" ? "rust" : "c";
@@ -532,6 +540,11 @@ const CLASS_FIELD_MODIFIERS = new Set([
   "lateinit",
   "val",
   "var",
+  "let",
+  "fileprivate",
+  "lazy",
+  "weak",
+  "unowned",
 ]);
 
 function isPythonClassFieldLine(t: string): boolean {
@@ -899,51 +912,105 @@ export function buildSkeletonSection(
     });
   }
 
+  const isContainerSym = (s: SymbolEntry): boolean =>
+    SKELETON_CONTAINER_KINDS.has(s.kind) ||
+    (SKELETON_TYPE_KINDS.has(s.kind) &&
+      s.endLine - s.startLine + 1 > 15 &&
+      all.some((c) => c !== s && c.startLine > s.startLine && c.endLine <= s.endLine));
+
+  const buildContainerMembers = (
+    container: SymbolEntry,
+    depth: number,
+  ): {
+    hdr: ReturnType<typeof collapseBraceCallable>;
+    ind: string;
+    closingLine?: string;
+    memberChunks: string[];
+  } => {
+    const children: SymbolEntry[] = [];
+    let cEnd = container.startLine;
+    for (const c of all) {
+      if (
+        c !== container &&
+        c.startLine > container.startLine &&
+        c.endLine <= container.endLine &&
+        c.startLine > cEnd
+      ) {
+        children.push(c);
+        cEnd = Math.max(cEnd, c.endLine);
+      }
+    }
+    const hdr =
+      lang === "py"
+        ? collapsePythonCallable(lines, container.startLine, container.endLine, true)
+        : collapseBraceCallable(lines, container.startLine, container.endLine, lang, true);
+    const ind = /^[ \t]*/.exec(lines[container.startLine - 1]!)?.[0] ?? "";
+    const fields = scanClassMemberFields(
+      lines,
+      hdr.headerEndLine,
+      container.endLine,
+      children,
+      lang,
+      ind.replace(/\t/g, "    ").length,
+    );
+    const members = [
+      ...fields.map((f) => ({
+        line: f.line,
+        text: f.text,
+        sym: null as SymbolEntry | null,
+      })),
+      ...children.map((c) => ({ line: c.startLine, text: "", sym: c })),
+    ].sort((a, b) => a.line - b.line);
+
+    const hasClosing = lang !== "py" && container.endLine > hdr.headerEndLine;
+    const closingLine = hasClosing ? `${ind}}` : undefined;
+    const memberChunks: string[] = [];
+    let mPrev = hdr.headerEndLine;
+    for (const item of members) {
+      if (!item.sym) {
+        memberChunks.push(item.text);
+        mPrev = Math.max(mPrev, item.line);
+      } else {
+        const c = item.sym;
+        const cDoc = extractPrecedingDoc(lines, c.startLine - 1, mPrev, lang);
+        let cBody: string[];
+        if (depth < 2 && isContainerSym(c)) {
+          const nested = buildContainerMembers(c, depth + 1);
+          if (nested.memberChunks.length === 0 && c.endLine > nested.hdr.headerEndLine) {
+            cBody = [
+              ...nested.hdr.outLines,
+              ...(lang === "py"
+                ? [`${nested.ind}    ... # L${c.startLine}-L${c.endLine}`]
+                : [`${nested.ind}  // ... (L${c.startLine}-L${c.endLine})`, `${nested.ind}}`]),
+            ];
+          } else {
+            cBody = [
+              ...nested.hdr.outLines,
+              ...nested.memberChunks,
+              ...(nested.closingLine ? [nested.closingLine] : []),
+            ];
+          }
+        } else if (SKELETON_TYPE_KINDS.has(c.kind)) {
+          cBody = renderTypeBlock(lines, c, lang);
+        } else if (lang === "py") {
+          cBody = collapsePythonCallable(lines, c.startLine, c.endLine).outLines;
+        } else {
+          cBody = collapseBraceCallable(lines, c.startLine, c.endLine, lang).outLines;
+        }
+        memberChunks.push([...cDoc, ...cBody].join("\n"));
+        mPrev = Math.max(mPrev, c.endLine);
+      }
+    }
+    return { hdr, ind, closingLine, memberChunks };
+  };
+
   let prevEnd = 0;
   for (const sym of tops) {
     const docLines = extractPrecedingDoc(lines, sym.startLine - 1, prevEnd, lang);
-    if (SKELETON_TYPE_KINDS.has(sym.kind)) {
-      blocks.push(buildTypeSkeletonBlock(docLines, lines, sym, lang));
-    } else if (SKELETON_CONTAINER_KINDS.has(sym.kind)) {
-      const children: SymbolEntry[] = [];
-      let cEnd = sym.startLine;
-      for (const c of all) {
-        if (
-          c !== sym &&
-          c.startLine > sym.startLine &&
-          c.endLine <= sym.endLine &&
-          c.startLine > cEnd
-        ) {
-          children.push(c);
-          cEnd = Math.max(cEnd, c.endLine);
-        }
-      }
-      const hdr =
-        lang === "py"
-          ? collapsePythonCallable(lines, sym.startLine, sym.endLine, true)
-          : collapseBraceCallable(lines, sym.startLine, sym.endLine, lang, true);
-      const ind = /^[ \t]*/.exec(lines[sym.startLine - 1]!)?.[0] ?? "";
-      const fields = scanClassMemberFields(
-        lines,
-        hdr.headerEndLine,
-        sym.endLine,
-        children,
-        lang,
-        ind.replace(/\t/g, "    ").length,
-      );
-      const members = [
-        ...fields.map((f) => ({
-          line: f.line,
-          text: f.text,
-          sym: null as SymbolEntry | null,
-        })),
-        ...children.map((c) => ({ line: c.startLine, text: "", sym: c })),
-      ].sort((a, b) => a.line - b.line);
+    if (isContainerSym(sym)) {
+      const { hdr, ind, closingLine, memberChunks } = buildContainerMembers(sym, 0);
 
-      const hasClosing = lang !== "py" && sym.endLine > hdr.headerEndLine;
-      const closingLine = hasClosing ? `${ind}}` : undefined;
-
-      if (members.length === 0 && sym.endLine > hdr.headerEndLine) {
+      if (memberChunks.length === 0 && sym.endLine > hdr.headerEndLine) {
         const bodyLines =
           lang === "py"
             ? [`${ind}    ... # L${sym.startLine}-L${sym.endLine}`]
@@ -952,24 +1019,6 @@ export function buildSkeletonSection(
           text: [...docLines, ...hdr.outLines, ...bodyLines].join("\n"),
         });
       } else {
-        const memberChunks: string[] = [];
-        let mPrev = hdr.headerEndLine;
-        for (const item of members) {
-          if (!item.sym) {
-            memberChunks.push(item.text);
-            mPrev = Math.max(mPrev, item.line);
-          } else {
-            const c = item.sym;
-            const cDoc = extractPrecedingDoc(lines, c.startLine - 1, mPrev, lang);
-            const cBody = SKELETON_TYPE_KINDS.has(c.kind)
-              ? renderTypeBlock(lines, c, lang)
-              : lang === "py"
-                ? collapsePythonCallable(lines, c.startLine, c.endLine).outLines
-                : collapseBraceCallable(lines, c.startLine, c.endLine, lang).outLines;
-            memberChunks.push([...cDoc, ...cBody].join("\n"));
-            mPrev = Math.max(mPrev, c.endLine);
-          }
-        }
         const chunkLines = [
           ...docLines,
           ...hdr.outLines,
@@ -1000,6 +1049,8 @@ export function buildSkeletonSection(
             : {}),
         });
       }
+    } else if (SKELETON_TYPE_KINDS.has(sym.kind)) {
+      blocks.push(buildTypeSkeletonBlock(docLines, lines, sym, lang));
     } else if (sym.kind === "const") {
       const chunk = [...docLines];
       const first = lines[sym.startLine - 1]!;

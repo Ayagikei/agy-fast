@@ -3975,4 +3975,107 @@ describe("read_slices", () => {
       await fs.rm(truncDir, { recursive: true, force: true });
     }
   });
+
+  it("expands Kotlin object / companion object and Swift actor / extension / large struct members in skeleton mode", async () => {
+    const mobileDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mobile-skel-"));
+    try {
+      await fs.writeFile(
+        path.join(mobileDir, "WidgetP1SnapshotManager.kt"),
+        [
+          "package io.ulives.widget",
+          "",
+          "object WidgetP1SnapshotManager {",
+          "    private const val MAX_ITEMS = 20",
+          "    private val lock = Any()",
+          "",
+          "    suspend fun refreshSnapshot(userId: String): Boolean = withContext(Dispatchers.IO) {",
+          "        val items = loadItems(userId)",
+          "        logger.w(null) { \"trailing lambda must not be a method\" }",
+          "        items.isNotEmpty()",
+          "    }",
+          "",
+          "    suspend fun buildMultiLineEq(id: Long): String =",
+          "        withContext(Dispatchers.IO) {",
+          "            logger.w(null) { \"also ignored\" }",
+          "            id.toString()",
+          "        }",
+          "",
+          "    fun clearCache() {",
+          "        println(MAX_ITEMS)",
+          "    }",
+          "}",
+          "",
+          "class SnapshotHolder {",
+          "    companion object Factory {",
+          "        fun createDefault(): SnapshotHolder {",
+          "            return SnapshotHolder()",
+          "        }",
+          "    }",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(mobileDir, "WidgetCache.swift"),
+        [
+          "import Foundation",
+          "",
+          "actor WidgetCache {",
+          "    private var entries: [String: Data] = [:]",
+          "",
+          "    func read(key: String) async -> Data? {",
+          "        return entries[key]",
+          "    }",
+          "}",
+          "",
+          "extension WidgetCache {",
+          "    func invalidateAll() {",
+          "        entries.removeAll()",
+          "    }",
+          "}",
+          "",
+          "struct LargeWidgetView {",
+          "    let title: String",
+          "    let subtitle: String",
+          "    let count: Int",
+          "    let enabled: Bool",
+          "    let a: Int",
+          "    let b: Int",
+          "    let c: Int",
+          "    let d: Int",
+          "    let e: Int",
+          "    let f: Int",
+          "    let g: Int",
+          "    let h: Int",
+          "",
+          "    func renderSummary() -> String {",
+          "        return title",
+          "    }",
+          "}",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const res = await runQuickOutline({
+        cwd: mobileDir,
+        paths: ["WidgetP1SnapshotManager.kt", "WidgetCache.swift"],
+        mode: "skeleton",
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.doesNotMatch(res.text, /object WidgetP1SnapshotManager\s*\{\s*\.\.\.\s*\}/);
+      assert.doesNotMatch(res.text, /logger\.w/);
+      assert.match(res.text, /suspend fun refreshSnapshot\(userId: String\): Boolean = withContext\(Dispatchers\.IO\) \{ \.\.\. \}/);
+      assert.match(res.text, /suspend fun buildMultiLineEq\(id: Long\): String =/);
+      assert.match(res.text, /fun clearCache\(\) \{ \.\.\. \}/);
+      assert.match(res.text, /companion object Factory \{/);
+      assert.match(res.text, /fun createDefault\(\): SnapshotHolder \{ \.\.\. \}/);
+      assert.match(res.text, /actor WidgetCache \{/);
+      assert.match(res.text, /func read\(key: String\) async -> Data\? \{ \.\.\. \}/);
+      assert.match(res.text, /extension WidgetCache \{/);
+      assert.match(res.text, /func invalidateAll\(\) \{ \.\.\. \}/);
+      assert.match(res.text, /func renderSummary\(\) -> String \{ \.\.\. \}/);
+    } finally {
+      await fs.rm(mobileDir, { recursive: true, force: true });
+    }
+  });
 });
