@@ -9,6 +9,99 @@ import path3 from "node:path";
 // src/benchmark-core.ts
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
+
+// src/utils/patch-parser.ts
+var header = /^\*\*\* (FILE|CREATE|OVERWRITE):(?:[ \t]+(.*))?$/;
+var opening = /^(<{7,}) SEARCH(?:\s+(.*))?$/;
+var contentOpening = /^(<{7,}) CONTENT$/;
+var example = String.raw`Example: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE`;
+function parsePatchToEdits(patch) {
+  const lines = patch.replace(/\r\n/g, "\n").split("\n");
+  const edits = [];
+  let i = 0;
+  const markerLine = () => lines[i].trimEnd();
+  const fail = (reason) => ({ ok: false, error: `Error: patch line ${Math.min(i + 1, lines.length)}: ${reason}.
+${example}` });
+  while (i < lines.length) {
+    if (!markerLine()) {
+      i++;
+      continue;
+    }
+    const section = header.exec(markerLine());
+    if (!section) return fail("expected a FILE, CREATE or OVERWRITE header");
+    const path4 = section[2]?.trimEnd();
+    if (!path4) return fail("empty section path");
+    i++;
+    if (section[1] !== "FILE") {
+      const contentMatch = i < lines.length ? contentOpening.exec(markerLine()) : null;
+      if (contentMatch) {
+        const closing = ">".repeat(contentMatch[1].length) + " CONTENT";
+        const start2 = ++i;
+        while (i < lines.length && markerLine() !== closing) i++;
+        if (i === lines.length) return fail("missing CONTENT closing marker");
+        edits.push({ path: path4, create: lines.slice(start2, i).join("\n"), overwrite: section[1] === "OVERWRITE" });
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < lines.length && !header.test(markerLine())) i++;
+      const newline = i < lines.length && i > start ? "\n" : "";
+      edits.push({ path: path4, create: lines.slice(start, i).join("\n") + newline, overwrite: section[1] === "OVERWRITE" });
+      continue;
+    }
+    const hunks = [];
+    while (i < lines.length && !header.test(markerLine())) {
+      if (!markerLine()) {
+        i++;
+        continue;
+      }
+      const match = opening.exec(markerLine());
+      if (!match) return fail("expected a SEARCH block");
+      const options = {};
+      for (const token of match[2]?.split(/\s+/) ?? []) {
+        if (/^all$/i.test(token)) {
+          if (options.replaceAll) return fail("duplicate ALL option");
+          options.replaceAll = true;
+        } else {
+          const range = /^L(\d+)(?:-L?(\d+))?$/i.exec(token);
+          if (!range) return fail(`unknown SEARCH option '${token}'`);
+          if (options.startLine !== void 0) return fail("duplicate line range");
+          options.startLine = Number(range[1]);
+          options.endLine = Number(range[2] ?? range[1]);
+          if (options.startLine < 1 || options.endLine < options.startLine) return fail(`invalid line range '${token}'`);
+        }
+      }
+      const separator = "=".repeat(match[1].length);
+      const closing = ">".repeat(match[1].length) + " REPLACE";
+      const start = ++i;
+      while (i < lines.length && markerLine() !== separator) {
+        if (markerLine() === closing || opening.exec(markerLine())?.[1] === match[1]) return fail("missing SEARCH separator");
+        i++;
+      }
+      if (i === lines.length) return fail("missing SEARCH separator");
+      const target = lines.slice(start, i).join("\n");
+      if (!target) return fail("empty SEARCH block");
+      const middle = ++i;
+      while (i < lines.length && markerLine() !== closing) {
+        if (opening.exec(markerLine())?.[1] === match[1]) return fail("missing REPLACE closing marker");
+        i++;
+      }
+      if (i === lines.length) return fail("missing REPLACE closing marker");
+      hunks.push({ target, replacement: lines.slice(middle, i).join("\n"), ...options });
+      i++;
+    }
+    if (!hunks.length) return fail(`FILE section '${path4}' has no hunks`);
+    edits.push({ path: path4, hunks });
+  }
+  return edits.length ? { ok: true, edits } : fail("no patch sections");
+}
+function countPatchLogicalOps(patch) {
+  if (typeof patch !== "string") return 0;
+  const result = parsePatchToEdits(patch);
+  return result.ok ? result.edits.reduce((sum, edit) => sum + (edit.hunks?.length ?? 1), 0) : 0;
+}
+
+// src/benchmark-core.ts
 import readline from "node:readline";
 
 // src/utils/symbol-shorthand.ts
@@ -1033,9 +1126,12 @@ function countSymbolSpecOps(spec) {
   return Math.max(1, parts.length);
 }
 function countApplyEditsOps(inner, cliVerify) {
+  if (inner.patch !== void 0 && inner.edits !== void 0) return 1;
   const eds = maybeParseJsonValue(inner.edits);
   let editOps = 0;
-  if (Array.isArray(eds)) {
+  if (inner.patch !== void 0 && inner.edits === void 0) {
+    editOps = typeof inner.patch === "string" ? countPatchLogicalOps(inner.patch) : 0;
+  } else if (Array.isArray(eds)) {
     for (const item of eds) {
       if (!isPlainRecord(item)) return 1;
       const hunks = maybeParseJsonValue(item.hunks);

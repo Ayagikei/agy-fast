@@ -10,6 +10,92 @@ import { isUtf8 } from "node:buffer";
 import { promises as fs5 } from "node:fs";
 import path5 from "node:path";
 
+// src/utils/patch-parser.ts
+var header = /^\*\*\* (FILE|CREATE|OVERWRITE):(?:[ \t]+(.*))?$/;
+var opening = /^(<{7,}) SEARCH(?:\s+(.*))?$/;
+var contentOpening = /^(<{7,}) CONTENT$/;
+var example = String.raw`Example: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE`;
+function parsePatchToEdits(patch) {
+  const lines = patch.replace(/\r\n/g, "\n").split("\n");
+  const edits = [];
+  let i = 0;
+  const markerLine = () => lines[i].trimEnd();
+  const fail = (reason) => ({ ok: false, error: `Error: patch line ${Math.min(i + 1, lines.length)}: ${reason}.
+${example}` });
+  while (i < lines.length) {
+    if (!markerLine()) {
+      i++;
+      continue;
+    }
+    const section = header.exec(markerLine());
+    if (!section) return fail("expected a FILE, CREATE or OVERWRITE header");
+    const path15 = section[2]?.trimEnd();
+    if (!path15) return fail("empty section path");
+    i++;
+    if (section[1] !== "FILE") {
+      const contentMatch = i < lines.length ? contentOpening.exec(markerLine()) : null;
+      if (contentMatch) {
+        const closing = ">".repeat(contentMatch[1].length) + " CONTENT";
+        const start2 = ++i;
+        while (i < lines.length && markerLine() !== closing) i++;
+        if (i === lines.length) return fail("missing CONTENT closing marker");
+        edits.push({ path: path15, create: lines.slice(start2, i).join("\n"), overwrite: section[1] === "OVERWRITE" });
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < lines.length && !header.test(markerLine())) i++;
+      const newline = i < lines.length && i > start ? "\n" : "";
+      edits.push({ path: path15, create: lines.slice(start, i).join("\n") + newline, overwrite: section[1] === "OVERWRITE" });
+      continue;
+    }
+    const hunks = [];
+    while (i < lines.length && !header.test(markerLine())) {
+      if (!markerLine()) {
+        i++;
+        continue;
+      }
+      const match = opening.exec(markerLine());
+      if (!match) return fail("expected a SEARCH block");
+      const options = {};
+      for (const token of match[2]?.split(/\s+/) ?? []) {
+        if (/^all$/i.test(token)) {
+          if (options.replaceAll) return fail("duplicate ALL option");
+          options.replaceAll = true;
+        } else {
+          const range = /^L(\d+)(?:-L?(\d+))?$/i.exec(token);
+          if (!range) return fail(`unknown SEARCH option '${token}'`);
+          if (options.startLine !== void 0) return fail("duplicate line range");
+          options.startLine = Number(range[1]);
+          options.endLine = Number(range[2] ?? range[1]);
+          if (options.startLine < 1 || options.endLine < options.startLine) return fail(`invalid line range '${token}'`);
+        }
+      }
+      const separator = "=".repeat(match[1].length);
+      const closing = ">".repeat(match[1].length) + " REPLACE";
+      const start = ++i;
+      while (i < lines.length && markerLine() !== separator) {
+        if (markerLine() === closing || opening.exec(markerLine())?.[1] === match[1]) return fail("missing SEARCH separator");
+        i++;
+      }
+      if (i === lines.length) return fail("missing SEARCH separator");
+      const target = lines.slice(start, i).join("\n");
+      if (!target) return fail("empty SEARCH block");
+      const middle = ++i;
+      while (i < lines.length && markerLine() !== closing) {
+        if (opening.exec(markerLine())?.[1] === match[1]) return fail("missing REPLACE closing marker");
+        i++;
+      }
+      if (i === lines.length) return fail("missing REPLACE closing marker");
+      hunks.push({ target, replacement: lines.slice(middle, i).join("\n"), ...options });
+      i++;
+    }
+    if (!hunks.length) return fail(`FILE section '${path15}' has no hunks`);
+    edits.push({ path: path15, hunks });
+  }
+  return edits.length ? { ok: true, edits } : fail("no patch sections");
+}
+
 // src/utils/arg-validation.ts
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -6493,8 +6579,8 @@ function classifyNonTextOverwriteBuffer(buf, relPath) {
 }
 async function readOverwriteOriginal(writeTargetPath, size, relPath) {
   if (size > OVERWRITE_HEADER_PEEK_BYTES) {
-    const header = await readFileHeaderBytes(writeTargetPath, OVERWRITE_HEADER_PEEK_BYTES);
-    const nonTextErr2 = classifyNonTextOverwriteBuffer(header, relPath);
+    const header2 = await readFileHeaderBytes(writeTargetPath, OVERWRITE_HEADER_PEEK_BYTES);
+    const nonTextErr2 = classifyNonTextOverwriteBuffer(header2, relPath);
     if (nonTextErr2) {
       return { ok: false, error: nonTextErr2 };
     }
@@ -6823,16 +6909,16 @@ function formatAppliedSummaryCompact(totalCount, noOpCount, dryRun) {
   const writtenCount = totalCount - noOpCount;
   return noOpCount > 0 ? `${writtenCount} file(s) written, ${noOpCount} unchanged` : `${writtenCount} file(s) written`;
 }
-function compactSummaryLinesToBytes(header, summaryLines, noOpCount, maxBytes) {
-  const full = `${header}
+function compactSummaryLinesToBytes(header2, summaryLines, noOpCount, maxBytes) {
+  const full = `${header2}
 ${summaryLines.join("\n")}`;
   if (Buffer.byteLength(full, "utf8") <= maxBytes) {
     return full;
   }
   const countSummary = formatAppliedSummaryCompact(summaryLines.length, noOpCount, false);
   const totalPhrase = formatAppliedCountPhrase(summaryLines.length, noOpCount, false);
-  const minimal = `${header} (${countSummary}; list omitted to preserve verify diagnostics)`;
-  const headerPrefix = `${header}
+  const minimal = `${header2} (${countSummary}; list omitted to preserve verify diagnostics)`;
+  const headerPrefix = `${header2}
 `;
   const kept = [];
   let usedBytes = Buffer.byteLength(headerPrefix, "utf8");
@@ -7078,9 +7164,9 @@ function formatUnifiedHunksFromOps(ops, contextLines = DIFF_CONTEXT_LINES) {
     const firstOp = hunkOps[0];
     const oldStart = oldCount === 0 ? firstOp.oldIdx : firstOp.oldIdx + 1;
     const newStart = newCount === 0 ? firstOp.newIdx : firstOp.newIdx + 1;
-    const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+    const header2 = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
     const body = hunkOps.map((op) => `${op.kind}${op.line}`);
-    return `${header}
+    return `${header2}
 ${body.join("\n")}`;
   });
 }
@@ -7278,7 +7364,20 @@ function packCompactDiffsWithinBudget(diffBlocks, maxBytes) {
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
 async function runApplyEdits(input) {
-  const parsedEdits = parseMaybeJsonArray(input?.edits);
+  let entries = input?.edits;
+  if (input?.patch !== void 0) {
+    if (entries !== void 0) return { text: "Error: specify either 'patch' or 'edits', not both.", isError: true };
+    if (typeof input.patch !== "string") {
+      if (typeof input.patch === "boolean" || input.patch === null) {
+        return corruptedEditsError([{ label: "patch", value: input.patch, expected: "a plain-text patch string" }]);
+      }
+      return { text: "Error: 'patch' must be a plain-text string.", isError: true };
+    }
+    const parsed = parsePatchToEdits(input.patch);
+    if (!parsed.ok) return { text: parsed.error, isError: true };
+    entries = parsed.edits;
+  }
+  const parsedEdits = parseMaybeJsonArray(entries);
   if (!parsedEdits.ok) {
     if (parsedEdits.kind === "corrupted_literal" || parsedEdits.kind === "wrong_type" && (typeof input?.edits === "boolean" || input?.edits === null)) {
       return corruptedEditsError([
@@ -7775,8 +7874,8 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       isError: true
     };
   }
-  const header = input.dryRun ? `Dry run validated ${plans.length} file(s) (0 files modified):` : noOpCount > 0 ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):` : `Applied edits to ${plans.length} file(s):`;
-  const appliedFull = `${header}
+  const header2 = input.dryRun ? `Dry run validated ${plans.length} file(s) (0 files modified):` : noOpCount > 0 ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):` : `Applied edits to ${plans.length} file(s):`;
+  const appliedFull = `${header2}
 ${summaryLines.join("\n")}`;
   if (!input.dryRun && validatedVerify) {
     const verifySpec = validatedVerify;
@@ -7807,7 +7906,7 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
     const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
     const preparedVerify = watchHint ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}
 ${watchHint}` } : rawPreparedVerify;
-    const verifyScopedHeader = status === "PASS" ? header : `${header} [VERIFY ${status} \u2014 fix before proceeding]`;
+    const verifyScopedHeader = status === "PASS" ? header2 : `${header2} [VERIFY ${status} \u2014 fix before proceeding]`;
     const verifyAppliedFull = `${verifyScopedHeader}
 ${summaryLines.join("\n")}`;
     const minApplied = `${verifyScopedHeader} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
@@ -8211,9 +8310,9 @@ function capBucketedItems(items, maxHits, unit) {
   }
   return { kept, omNonTest, omTest };
 }
-function createBudgetedRenderer(header, items, bucketed, unit, baseOmNonTest, baseOmTest, scanTruncated, budgetExceeded, leadNote, extraFooterNote) {
+function createBudgetedRenderer(header2, items, bucketed, unit, baseOmNonTest, baseOmTest, scanTruncated, budgetExceeded, leadNote, extraFooterNote) {
   if (items.length === 0) {
-    return { text: `${header}
+    return { text: `${header2}
 ${budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)"}` };
   }
   const makeFooter = (omNonTest, omTest, shown) => {
@@ -8239,9 +8338,9 @@ ${budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' 
   };
   const render = (cb, bb) => {
     const bounded = Number.isFinite(cb) || Number.isFinite(bb);
-    const fullHdr = leadNote ? `${header}
-${leadNote}` : header;
-    const hdr = leadNote && bounded && (cb <= fullHdr.length + 24 || bb <= bLen(fullHdr) + 24) ? header : fullHdr;
+    const fullHdr = leadNote ? `${header2}
+${leadNote}` : header2;
+    const hdr = leadNote && bounded && (cb <= fullHdr.length + 24 || bb <= bLen(fullHdr) + 24) ? header2 : fullHdr;
     const hdrB = bLen(hdr);
     if (bounded && (cb <= hdr.length + 24 || bb <= hdrB + 24)) return null;
     const totalItemHits = items.reduce((a, b) => a + b.hitCount, 0);
@@ -8311,11 +8410,11 @@ ${s}`;
     }
     return out;
   };
-  return { text: render(Infinity, Infinity) ?? `${header}
+  return { text: render(Infinity, Infinity) ?? `${header2}
 (no matches)`, customFit: render };
 }
 function buildSymbolSection(params) {
-  const { header, files, symbol, caseSensitive, maxResults, scanTruncated, budgetExceeded = false, formatSnippet: formatSnippet2 } = params;
+  const { header: header2, files, symbol, caseSensitive, maxResults, scanTruncated, budgetExceeded = false, formatSnippet: formatSnippet2 } = params;
   const classify = createSymbolClassifier(symbol, caseSensitive);
   const buckets = { definitions: [], "exports/imports": [], usages: [], "tests/comments": [] };
   let rawMatchCount = 0;
@@ -8331,7 +8430,7 @@ function buildSymbolSection(params) {
   const ordered = SYMBOL_BUCKETS.flatMap((b) => buckets[b]);
   const { kept, omNonTest, omTest } = capBucketedItems(ordered, maxResults, "hits");
   const leadNote = buckets.definitions.length === 0 && rawMatchCount > 0 && (rawMatchCount >= SYMBOL_SCAN_CAP || scanTruncated) ? SYMBOL_CAP_NO_DEFS_NOTE : void 0;
-  return createBudgetedRenderer(header, kept, true, "hits", omNonTest, omTest, scanTruncated, budgetExceeded, leadNote);
+  return createBudgetedRenderer(header2, kept, true, "hits", omNonTest, omTest, scanTruncated, budgetExceeded, leadNote);
 }
 function findInnermostSymbol(symbols, ln) {
   let best = null;
@@ -8397,7 +8496,7 @@ function renderEnclosingBlock(sym, hits, lines, fallback) {
 }
 async function buildEnclosingSection(params) {
   const {
-    header,
+    header: header2,
     baseCwd,
     files,
     extractSymbols: extractSymbols2,
@@ -8478,7 +8577,7 @@ async function buildEnclosingSection(params) {
   const leadNote = symbolMode && defMatchCount === 0 && rawMatchCount > 0 && (rawMatchCount >= SYMBOL_SCAN_CAP || scanTruncated) ? SYMBOL_CAP_NO_DEFS_NOTE : void 0;
   const enclosingCapNote = cappedEnclosingFiles ? `enclosing expanded for ${filesToInspect.length} of ${uniqueFiles.length} matched files` : void 0;
   return createBudgetedRenderer(
-    header,
+    header2,
     items,
     Boolean(symbolMode),
     "blocks",
@@ -8883,7 +8982,7 @@ async function findGitCoChanges(relTarget, cwd, remainingMs) {
   return out;
 }
 async function runRelatedQuery(params) {
-  const { header, pattern, baseCwd, searchRoot, remainingMs, searchText } = params;
+  const { header: header2, pattern, baseCwd, searchRoot, remainingMs, searchText } = params;
   const trimmed = pattern.trim();
   if (!trimmed) throw new Error("Related query 'pattern' must be a non-empty file path");
   let targetAbs = resolvePath(trimmed, baseCwd), cwd = baseCwd;
@@ -8913,7 +9012,7 @@ async function runRelatedQuery(params) {
   const render = (cb, bb) => {
     const bounded = Number.isFinite(cb) || Number.isFinite(bb);
     const fmt = (cnts2) => {
-      const out = [header];
+      const out = [header2];
       for (let i = 0; i < secs.length; i++) {
         const s = secs[i];
         if (!s.items.length) {
@@ -12062,10 +12161,10 @@ function extractCssSymbols(lines, compactOnly = false) {
           const tm = tokenBlockRe.exec(trimmed);
           if (tm && tm[1]) {
             const endLine = findBraceBlockEnd(lines, i, "css");
-            const header = trimmed.slice(0, trimmed.indexOf("{")).trim().replace(/\s+/g, " ").slice(0, 60);
+            const header2 = trimmed.slice(0, trimmed.indexOf("{")).trim().replace(/\s+/g, " ").slice(0, 60);
             symbols.push({
               kind: "tokens",
-              name: header || tm[1],
+              name: header2 || tm[1],
               startLine: i + 1,
               endLine,
               depth: 0
@@ -13862,19 +13961,19 @@ function formatSymbolLine(s) {
   return `${indent}${span} [${s.kind}] ${s.name}${detail}`;
 }
 function formatStandardOutlineSection(relPath, lines, symbols, headerSuffix = "") {
-  const header = `## Outline: ${relPath} (${lines.length} lines)${headerSuffix}`;
+  const header2 = `## Outline: ${relPath} (${lines.length} lines)${headerSuffix}`;
   if (symbols.length === 0) {
     return {
       kind: "static",
-      fullText: `${header}
+      fullText: `${header2}
 (no top-level symbols detected)`
     };
   }
   return {
     kind: "outline",
-    header,
+    header: header2,
     symbols,
-    fullText: `${header}
+    fullText: `${header2}
 ${symbols.map(formatSymbolLine).join("\n")}`
   };
 }
@@ -14470,7 +14569,7 @@ function buildSkeletonSection(relPath, extPath, lines, symbols, headerSuffix = "
     tops.push(sym);
     covered = Math.max(covered, sym.endLine);
   }
-  const header = `## Skeleton: ${relPath} (${lines.length} lines)${headerSuffix}`;
+  const header2 = `## Skeleton: ${relPath} (${lines.length} lines)${headerSuffix}`;
   const blocks = [];
   const imports = extractSkeletonImports(lines, lang);
   if (imports.length > 0) {
@@ -14605,9 +14704,9 @@ function buildSkeletonSection(relPath, extPath, lines, symbols, headerSuffix = "
   }
   return {
     kind: "skeleton",
-    header,
+    header: header2,
     blocks,
-    fullText: `${header}
+    fullText: `${header2}
 ${blocks.map((b) => b.text).join("\n\n")}`
   };
 }
@@ -14772,15 +14871,15 @@ ${pickedMembers.join("\n")}${tail}`;
   }
   return kept.length > 0 ? `${kept.join("\n")}${suffix}` : null;
 }
-function packSkeletonToBudget(header, blocks, charBudget, byteBudget) {
-  const fullText = blocks.length > 0 ? `${header}
-${blocks.map((b) => b.text).join("\n\n")}` : header;
+function packSkeletonToBudget(header2, blocks, charBudget, byteBudget) {
+  const fullText = blocks.length > 0 ? `${header2}
+${blocks.map((b) => b.text).join("\n\n")}` : header2;
   if (fullText.length <= charBudget && Buffer.byteLength(fullText, "utf8") <= byteBudget) {
     return { text: fullText, truncated: false };
   }
   const picked = [];
-  let usedChars = header.length;
-  let usedBytes = Buffer.byteLength(header, "utf8");
+  let usedChars = header2.length;
+  let usedBytes = Buffer.byteLength(header2, "utf8");
   let outerFooter = "";
   let emittedPartial = false;
   for (let i = 0; i < blocks.length; i++) {
@@ -14853,18 +14952,18 @@ ${blocks.map((b) => b.text).join("\n\n")}` : header;
   }
   if (picked.length > 0) {
     return {
-      text: `${header}
+      text: `${header2}
 ${picked.join("\n\n")}${outerFooter}`,
       truncated: emittedPartial || outerFooter.length > 0 || picked.length < blocks.length
     };
   }
   const fallbackFooter = pickSkeletonOuterFooter(
     blocks.length,
-    charBudget - header.length,
-    byteBudget - Buffer.byteLength(header, "utf8")
+    charBudget - header2.length,
+    byteBudget - Buffer.byteLength(header2, "utf8")
   );
   return {
-    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    text: fallbackFooter ? `${header2}${fallbackFooter}` : header2,
     truncated: true
   };
 }
@@ -17389,10 +17488,10 @@ async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sor
     return `${relPrefix}/${f}`;
   });
   const truncated = walked.truncated || sortedFiles.length > maxResults;
-  const header = notePrefix ? `${notePrefix}
+  const header2 = notePrefix ? `${notePrefix}
 ` : "";
   if (!truncated) {
-    return `${header}${items.join("\n")}`;
+    return `${header2}${items.join("\n")}`;
   }
   const omitted = sortedFiles.slice(maxResults);
   const dirCounts = /* @__PURE__ */ new Map();
@@ -17407,7 +17506,7 @@ async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sor
   const budgetNote = walked.timedOut || walked.dirsTruncated ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
   const suffix = `
 ... [truncated at ${maxResults} of ${totalLabel} files${dirSummary}${budgetNote}]`;
-  return `${header}${items.join("\n")}${suffix}`;
+  return `${header2}${items.join("\n")}${suffix}`;
 }
 async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const maxResults = clampInt(query.maxResults, 1, 300, 80);
@@ -17762,7 +17861,7 @@ function fitShrunkMatchLine(line, maxChars, maxBytes) {
 }
 function formatBudgetedContentSection(params) {
   const {
-    header,
+    header: header2,
     files,
     totalMatches,
     maxResultsTruncated,
@@ -17770,7 +17869,7 @@ function formatBudgetedContentSection(params) {
     charBudget,
     byteBudget
   } = params;
-  const headerCost = measureCost(header);
+  const headerCost = measureCost(header2);
   if (charBudget <= headerCost.chars + 40 || byteBudget <= headerCost.bytes + 40) {
     return null;
   }
@@ -18114,7 +18213,7 @@ function formatBudgetedContentSection(params) {
       }
     }
   }
-  const parts = [header];
+  const parts = [header2];
   for (let f = 0; f < shownFiles; f++) {
     const st = states[f];
     parts.push(`
@@ -18237,7 +18336,7 @@ function wrapCustomFitWithPermNote(customFit, permNote) {
 }
 async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
   const queryPath = query.path !== void 0 && query.path !== "" ? query.path : query.cwd;
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${queryPath ? ` (in ${queryPath})` : ""}`;
+  const header2 = `## Query ${index + 1} [${query.type}] ${query.pattern}${queryPath ? ` (in ${queryPath})` : ""}`;
   try {
     if (query.cwd !== void 0 && typeof query.cwd !== "string") {
       throw new Error("Query cwd must be a string");
@@ -18292,17 +18391,17 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
     if (query.type === "git") {
       const gitCwd = targetStat.isFile() ? path9.dirname(searchRoot) : searchRoot;
       const out = await runGitQuery(query, gitCwd, budget);
-      return { header, text: `${header}
+      return { header: header2, text: `${header2}
 ${out}` };
     }
     if (query.type === "glob") {
       const out = await runGlobQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}
+      return { header: header2, text: `${header2}
 ${out}` };
     }
     if (query.type === "fuzzy") {
       const out = await runFuzzyQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}
+      return { header: header2, text: `${header2}
 ${out}` };
     }
     const runContentSearch = async (q, root) => {
@@ -18351,7 +18450,7 @@ ${out}` };
     };
     if (query.type === "related") {
       const related = await runRelatedQuery({
-        header,
+        header: header2,
         pattern: query.pattern,
         baseCwd,
         searchRoot: targetStat.isDirectory() ? searchRoot : baseCwd,
@@ -18364,7 +18463,7 @@ ${out}` };
           return res.files;
         }
       });
-      return { header, text: related.text, customFit: related.customFit };
+      return { header: header2, text: related.text, customFit: related.customFit };
     }
     if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
       const isSymbol = query.type === "symbol";
@@ -18397,12 +18496,12 @@ ${out}` };
         }).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0 ? `
 ... [truncated; showing ${res.files.length} files${budgetNote}]` : "";
-        return { header, text: `${header}
+        return { header: header2, text: `${header2}
 ${body}${footer}${permNote}` };
       }
       if (query.enclosing) {
         const sec = await buildEnclosingSection({
-          header,
+          header: header2,
           baseCwd,
           files: res.files,
           extractSymbols,
@@ -18417,14 +18516,14 @@ ${body}${footer}${permNote}` };
           budgetExceeded: res.budgetExceeded
         });
         return {
-          header,
+          header: header2,
           text: `${sec.text}${permNote}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
       if (isSymbol) {
         const sec = buildSymbolSection({
-          header,
+          header: header2,
           files: res.files,
           symbol: symName,
           caseSensitive: query.caseSensitive !== false,
@@ -18434,16 +18533,16 @@ ${body}${footer}${permNote}` };
           formatSnippet: formatLineSnippet
         });
         return {
-          header,
+          header: header2,
           text: `${sec.text}${permNote}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
       const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
-      const text = `${header}
+      const text = `${header2}
 ${formattedBody}${permNote}`;
       return {
-        header,
+        header: header2,
         text,
         contentResult: res.files.length > 0 ? {
           files: res.files,
@@ -18461,7 +18560,7 @@ ${formattedBody}${permNote}`;
       )
     );
   } catch (err) {
-    return { header, text: `${header}
+    return { header: header2, text: `${header2}
 ERROR: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
@@ -18798,7 +18897,7 @@ function pickTopLevelOmissionFooter(omittedTop, minStart, maxEnd, hasOmittedNest
   }
   return null;
 }
-function packOutlineToBudget(header, symbols, charBudget, byteBudget) {
+function packOutlineToBudget(header2, symbols, charBudget, byteBudget) {
   const items = symbols.map((sym) => {
     const line = formatSymbolLine(sym);
     return {
@@ -18808,8 +18907,8 @@ function packOutlineToBudget(header, symbols, charBudget, byteBudget) {
       bytes: Buffer.byteLength(line, "utf8") + 1
     };
   });
-  const headerChars = header.length;
-  const headerBytes = Buffer.byteLength(header, "utf8");
+  const headerChars = header2.length;
+  const headerBytes = Buffer.byteLength(header2, "utf8");
   let fullChars = headerChars;
   let fullBytes = headerBytes;
   for (const item of items) {
@@ -18818,7 +18917,7 @@ function packOutlineToBudget(header, symbols, charBudget, byteBudget) {
   }
   if (fullChars <= charBudget && fullBytes <= byteBudget) {
     return {
-      text: `${header}
+      text: `${header2}
 ${items.map((it) => it.line).join("\n")}`,
       truncated: false
     };
@@ -18877,10 +18976,10 @@ ${items.map((it) => it.line).join("\n")}`,
       const ordered = [...selected].sort((a, b) => a - b);
       const footer = omittedNested > 0 ? formatNestedOmissionFooter(omittedNested, useCompact) : "";
       if (ordered.length === 0) {
-        return { text: `${header}${footer}`, truncated: omittedNested > 0 };
+        return { text: `${header2}${footer}`, truncated: omittedNested > 0 };
       }
       return {
-        text: `${header}
+        text: `${header2}
 ${ordered.map((idx) => items[idx].line).join("\n")}${footer}`,
         truncated: omittedNested > 0
       };
@@ -18947,7 +19046,7 @@ ${ordered.map((idx) => items[idx].line).join("\n")}${footer}`,
   if (packed.pickedCount > 0) {
     const pickedLines = topIndices.slice(0, packed.pickedCount).map((idx) => items[idx].line);
     return {
-      text: `${header}
+      text: `${header2}
 ${pickedLines.join("\n")}${packed.footer}`,
       truncated: packed.pickedCount < m || nestedTotalCount > 0
     };
@@ -18961,7 +19060,7 @@ ${pickedLines.join("\n")}${packed.footer}`,
     byteBudget - headerBytes
   ) : null;
   return {
-    text: fallbackFooter ? `${header}${fallbackFooter}` : header,
+    text: fallbackFooter ? `${header2}${fallbackFooter}` : header2,
     truncated: true
   };
 }
@@ -20308,7 +20407,7 @@ ${watchHint}` : baseBody;
         MAX_CMD_ECHO_CHARS,
         MAX_CMD_ECHO_BYTES
       );
-      const header = `${badgeLine}
+      const header2 = `${badgeLine}
 $ ${echoCmd}
 `;
       const rawPrepared = prepareCompactCommandOutput({
@@ -20329,10 +20428,10 @@ ${watchHint}` } : rawPrepared;
         spec,
         echoCmd,
         badgeLine,
-        header,
+        header: header2,
         prepared,
         pass1Body: pass1Meta.text,
-        pass1Block: `${header}${pass1Meta.text}`,
+        pass1Block: `${header2}${pass1Meta.text}`,
         pass1Truncated: pass1Meta.truncated
       });
     }
@@ -22888,7 +22987,14 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
         return null;
       }
     }
-    const rawEdits = parseArrayOrJsonString(args.edits, false);
+    let entries = args.edits;
+    if (args.patch !== void 0) {
+      if (entries !== void 0 || typeof args.patch !== "string") return null;
+      const parsed = parsePatchToEdits(args.patch);
+      if (!parsed.ok) return null;
+      entries = parsed.edits;
+    }
+    const rawEdits = parseArrayOrJsonString(entries, false);
     if (!rawEdits || rawEdits.length === 0) return null;
     for (const item of rawEdits) {
       if (!item || typeof item !== "object" || Array.isArray(item)) return null;
@@ -23476,15 +23582,15 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
   return {
     name: "apply_edits",
-    description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
+    description: "Atomic edits. Prefer patch in lazy mode: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE or *** CREATE: p / *** OVERWRITE: p plus content. SEARCH accepts L10-L25 and ALL. Otherwise use edits. One edits entry per file. Omit line bounds for a unique target. bestEffort skips invalid files; dryRun previews; diff shows changes; verify runs after writes (CI=1). Absolute cwd if no roots/list.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: { type: "string" },
         edits: editsSchema,
+        patch: { type: "string" },
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
         diff: { type: "boolean" },
@@ -23499,8 +23605,7 @@ function buildApplyEditsToolDefinition(compat) {
           minimum: 300,
           maximum: 7500
         }
-      },
-      required: ["edits"]
+      }
     }
   };
 }

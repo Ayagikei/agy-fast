@@ -996,6 +996,17 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(cm.swarmWorkerSessionsWithAgyFast, 0);
   });
 
+  it("counts hunks, creations and executed verification in lazy patch calls", () => {
+    const block = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE";
+    const patch = `*** FILE: a\n${block}\n${block}\n*** CREATE: b\n${block}`;
+    for (const [args, expected] of [[{ patch }, 3], [{ patch, verify: "npm test" }, 4], [{ patch, verify: "npm test", dryRun: true }, 3], [{ patch: "invalid" }, 1]] as const) {
+      const steps = parseTranscriptJsonl(JSON.stringify({
+        type: "PLANNER_RESPONSE", created_at: "2026-11-20T22:00:01Z",
+        tool_calls: [{ name: "call_mcp_tool", args: { ServerName: "agy-fast_fast", ToolName: "apply_edits", Arguments: args } }],
+      }));
+      assert.equal(analyzeTranscriptSessions([steps]).agyFastLogicalOps, expected);
+    }
+  });
   it("discovers IDE/ACP --local brains, handles middle-truncated cmds, direct MCP arg corruption, git tag parity, and --since coordinator identity", async () => {
     // 1. --local discovers Antigravity IDE and ACP/T3 provider brains
     const multiHome = path.join(tmpDir, "multi-surface-home");

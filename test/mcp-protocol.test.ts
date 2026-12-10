@@ -150,12 +150,7 @@ describe("MCP Stdio Server end-to-end", () => {
           name: "apply_edits",
           arguments: {
             cwd: tmpDir,
-            edits: [
-              {
-                path: "demo.ts",
-                hunks: [{ target: "hi ${name}", replacement: "hello ${name}" }],
-              },
-            ],
+            patch: "*** FILE: demo.ts\n<<<<<<< SEARCH\nhi ${name}\n=======\nhello ${name}\n>>>>>>> REPLACE",
           },
         },
       },
@@ -403,6 +398,10 @@ describe("MCP Stdio Server end-to-end", () => {
       );
       assert.deepEqual(batchQueryProps?.cwd, { type: "string" });
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
+      const expectedBytes = { standard: { array: 1255, string: 1182 }, minimal: { array: 1149, string: 1127 } };
+      assert.equal(Buffer.byteLength(JSON.stringify(applyTool), "utf8"), expectedBytes[compat][mode]);
+      assert.deepEqual((applyTool.inputSchema.properties as Record<string, unknown>).patch, { type: "string" });
+      assert.equal(applyTool.inputSchema.required, undefined);
       assert.match(applyTool.description, /One edits entry per file/);
       assert.match(applyTool.description, /Omit line bounds for a unique target/);
       assert.match(applyTool.description, /CI=1/);

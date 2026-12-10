@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { parsePatchToEdits } from "../utils/patch-parser.js";
 import {
   formatCorruptedArrayError,
   isPlainObject,
@@ -62,7 +63,8 @@ export interface VerifySpec {
 export interface ApplyEditsInput {
   cwd?: string;
   /** A JSON array string of file edits, or the array itself. */
-  edits: string | FileEdit[];
+  edits?: string | FileEdit[];
+  patch?: string;
   dryRun?: boolean;
   bestEffort?: boolean;
   diff?: boolean;
@@ -2215,7 +2217,20 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
 export async function runApplyEdits(
   input: ApplyEditsInput,
 ): Promise<{ text: string; isError: boolean }> {
-  const parsedEdits = parseMaybeJsonArray(input?.edits);
+  let entries = input?.edits;
+  if (input?.patch !== undefined) {
+    if (entries !== undefined) return { text: "Error: specify either 'patch' or 'edits', not both.", isError: true };
+    if (typeof input.patch !== "string") {
+      if (typeof input.patch === "boolean" || input.patch === null) {
+        return corruptedEditsError([{ label: "patch", value: input.patch, expected: "a plain-text patch string" }]);
+      }
+      return { text: "Error: 'patch' must be a plain-text string.", isError: true };
+    }
+    const parsed = parsePatchToEdits(input.patch);
+    if (!parsed.ok) return { text: parsed.error, isError: true };
+    entries = parsed.edits;
+  }
+  const parsedEdits = parseMaybeJsonArray(entries);
   if (!parsedEdits.ok) {
     if (
       parsedEdits.kind === "corrupted_literal" ||

@@ -1,5 +1,6 @@
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
+import { countPatchLogicalOps } from "./utils/patch-parser.js";
 import readline from "node:readline";
 import { splitSymbolShorthandSpec } from "./utils/symbol-shorthand.js";
 
@@ -1388,9 +1389,12 @@ function countApplyEditsOps(
   inner: Record<string, unknown>,
   cliVerify?: string,
 ): number {
+  if (inner.patch !== undefined && inner.edits !== undefined) return 1;
   const eds = maybeParseJsonValue(inner.edits);
   let editOps = 0;
-  if (Array.isArray(eds)) {
+  if (inner.patch !== undefined && inner.edits === undefined) {
+    editOps = typeof inner.patch === "string" ? countPatchLogicalOps(inner.patch) : 0;
+  } else if (Array.isArray(eds)) {
     for (const item of eds) {
       if (!isPlainRecord(item)) return 1;
       const hunks = maybeParseJsonValue(item.hunks);

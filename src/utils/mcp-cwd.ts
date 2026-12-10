@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parsePatchToEdits } from "./patch-parser.js";
 import { canonicalizeDirSync } from "./session-workspace.js";
 import { splitSymbolShorthandSpec } from "./symbol-shorthand.js";
 
@@ -379,7 +380,14 @@ export function inferCwdFromAllAbsoluteToolArgs(
         return null;
       }
     }
-    const rawEdits = parseArrayOrJsonString(args.edits, false);
+    let entries = args.edits;
+    if (args.patch !== undefined) {
+      if (entries !== undefined || typeof args.patch !== "string") return null;
+      const parsed = parsePatchToEdits(args.patch);
+      if (!parsed.ok) return null;
+      entries = parsed.edits;
+    }
+    const rawEdits = parseArrayOrJsonString(entries, false);
     if (!rawEdits || rawEdits.length === 0) return null;
     for (const item of rawEdits) {
       if (!item || typeof item !== "object" || Array.isArray(item)) return null;

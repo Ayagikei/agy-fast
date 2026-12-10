@@ -339,18 +339,15 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
-
   return {
     name: "apply_edits",
-    description: preferStringEdits
-      ? baseDesc
-      : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
+    description: "Atomic edits. Prefer patch in lazy mode: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE or *** CREATE: p / *** OVERWRITE: p plus content. SEARCH accepts L10-L25 and ALL. Otherwise use edits. One edits entry per file. Omit line bounds for a unique target. bestEffort skips invalid files; dryRun previews; diff shows changes; verify runs after writes (CI=1). Absolute cwd if no roots/list.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: { type: "string" },
         edits: editsSchema,
+        patch: { type: "string" },
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
         diff: { type: "boolean" },
@@ -366,7 +363,6 @@ function buildApplyEditsToolDefinition(
           maximum: 7500,
         },
       },
-      required: ["edits"],
     },
   };
 }
