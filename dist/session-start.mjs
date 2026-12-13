@@ -1409,9 +1409,58 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 function shortEntryName(name, maxLen = 28) {
   return name.length > maxLen ? `${sliceSafeChars(name, maxLen - 3)}...` : name;
 }
+var MAX_NESTED_RULE_ANCHOR_CHARS = 120;
+var MAX_NESTED_RULE_ITEMS = 4;
+var NESTED_RULE_FILE_PRIORITY = /* @__PURE__ */ new Map([
+  ["agents.md", 0],
+  ["claude.md", 1],
+  ["gemini.md", 2]
+]);
+function formatNestedRulesSummary(rulePaths) {
+  if (rulePaths.length === 0) return null;
+  const sorted = [...new Set(rulePaths)].sort((a, b) => {
+    const aBase = (a.split("/").pop() ?? a).toLowerCase();
+    const bBase = (b.split("/").pop() ?? b).toLowerCase();
+    const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
+    const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
+    if (aPrio !== bPrio) return aPrio - bPrio;
+    return a.localeCompare(b);
+  });
+  const prefix = "Rules: ";
+  const shown = [];
+  let line = prefix;
+  for (let i = 0; i < Math.min(sorted.length, MAX_NESTED_RULE_ITEMS); i++) {
+    const item = sorted[i];
+    const sep = shown.length > 0 ? ", " : "";
+    const remainingAfter = sorted.length - (i + 1);
+    const moreReserve = remainingAfter > 0 ? ` (+${remainingAfter} more)` : "";
+    const candidate = `${line}${sep}${item}`;
+    const candidateWithReserve = `${candidate}${moreReserve}`;
+    if (shown.length > 0 && (candidateWithReserve.length > MAX_NESTED_RULE_ANCHOR_CHARS || Buffer.byteLength(candidateWithReserve, "utf8") > MAX_NESTED_RULE_ANCHOR_CHARS)) {
+      break;
+    }
+    if (shown.length === 0 && (candidateWithReserve.length > MAX_NESTED_RULE_ANCHOR_CHARS || Buffer.byteLength(candidateWithReserve, "utf8") > MAX_NESTED_RULE_ANCHOR_CHARS)) {
+      const availBytes = MAX_NESTED_RULE_ANCHOR_CHARS - Buffer.byteLength(prefix, "utf8") - Buffer.byteLength(moreReserve, "utf8");
+      if (availBytes < 8) return null;
+      const truncatedItem = `${sliceUtf8Bytes(item, availBytes - 3)}...`;
+      shown.push(truncatedItem);
+      line = `${prefix}${truncatedItem}`;
+      break;
+    }
+    shown.push(item);
+    line = candidate;
+  }
+  if (shown.length === 0) return null;
+  const omitted = sorted.length - shown.length;
+  const finalLine = omitted > 0 ? `${line} (+${omitted} more)` : line;
+  return Buffer.byteLength(finalLine, "utf8") <= MAX_NESTED_RULE_ANCHOR_CHARS ? finalLine : sliceUtf8Bytes(finalLine, MAX_NESTED_RULE_ANCHOR_CHARS);
+}
 async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
   if (!topRes.ok) {
-    return topRes.timedOut ? "Layout (2 levels):\n  ... (scan timed out)" : null;
+    return {
+      treeSummary: topRes.timedOut ? "Layout (2 levels):\n  ... (scan timed out)" : null,
+      rulesSummary: null
+    };
   }
   const topEntries = topRes.value;
   const filteredTop = topEntries.filter(
@@ -1428,7 +1477,7 @@ async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
     if (aCollapse !== bCollapse) return aCollapse ? 1 : -1;
     return a.name.localeCompare(b.name);
   });
-  if (filteredTop.length === 0) return null;
+  if (filteredTop.length === 0) return { treeSummary: null, rulesSummary: null };
   const lines = [];
   const maxTop = 20;
   const shownTop = filteredTop.slice(0, maxTop);
@@ -1441,8 +1490,8 @@ async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
     if (filteredTop.length > maxTop) {
       lines.push(`  ... (+${filteredTop.length - maxTop} more top-level entries)`);
     }
-    return `Layout (1 level):
-${lines.join("\n")}`;
+    return { treeSummary: `Layout (1 level):
+${lines.join("\n")}`, rulesSummary: null };
   }
   const subResults = new Array(shownTop.length);
   let nextIdx = 0;
@@ -1460,7 +1509,8 @@ ${lines.join("\n")}`;
             collapsedCount: null,
             children: [],
             more: 0,
-            timedOut: false
+            timedOut: false,
+            nestedRules: []
           };
           continue;
         }
@@ -1472,7 +1522,8 @@ ${lines.join("\n")}`;
             collapsedCount: null,
             children: [],
             more: 0,
-            timedOut: subRes.timedOut
+            timedOut: subRes.timedOut,
+            nestedRules: []
           };
           continue;
         }
@@ -1494,9 +1545,16 @@ ${lines.join("\n")}`;
             collapsedCount: valid.length,
             children: [],
             more: 0,
-            timedOut: false
+            timedOut: false,
+            nestedRules: []
           };
           continue;
+        }
+        const nestedRules = [];
+        for (const child of valid) {
+          if (child.isFile() && NESTED_RULE_FILE_PRIORITY.has(child.name.toLowerCase())) {
+            nestedRules.push(`${entry.name}/${child.name}`);
+          }
         }
         const maxSub = 6;
         const children = valid.slice(0, maxSub).map((s) => {
@@ -1509,14 +1567,17 @@ ${lines.join("\n")}`;
           collapsedCount: null,
           children,
           more: Math.max(0, valid.length - maxSub),
-          timedOut: false
+          timedOut: false,
+          nestedRules
         };
       }
     })
   );
   let timedOutDirs = 0;
+  const allNestedRules = [];
   for (const item of subResults) {
     if (item.timedOut) timedOutDirs++;
+    if (item.nestedRules.length > 0) allNestedRules.push(...item.nestedRules);
     if (!item.isDir) {
       lines.push(`  ${item.name}`);
     } else if (item.collapsedCount !== null) {
@@ -1536,8 +1597,11 @@ ${lines.join("\n")}`;
       `  ... (${timedOutDirs} dir${timedOutDirs === 1 ? "" : "s"} skipped; scan timed out)`
     );
   }
-  return `Layout (2 levels):
-${lines.join("\n")}`;
+  return {
+    treeSummary: `Layout (2 levels):
+${lines.join("\n")}`,
+    rulesSummary: formatNestedRulesSummary(allNestedRules)
+  };
 }
 var MAX_ENV_ANCHOR_CHARS = 96;
 var VERIFY_SCRIPT_PRIORITY = [
@@ -1956,7 +2020,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     subdirCache.set(dirName, promise);
     return promise;
   };
-  const [gitSummary, treeSummary, projectAndEnv] = await Promise.all([
+  const [gitSummary, treeAndRules, projectAndEnv] = await Promise.all([
     gitPromise,
     getTwoLevelTree(topRes, isHomeRoot, readTopSubdir),
     getProjectAndEnvSummary(
@@ -1968,11 +2032,17 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
       readTopSubdir
     )
   ]);
+  const { treeSummary, rulesSummary } = treeAndRules;
   const { projectSummary, envSummary } = projectAndEnv;
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
-  const sections = [header, gitSummary, projectSummary, envSummary, treeSummary].filter(
-    (s) => Boolean(s)
-  );
+  const sections = [
+    header,
+    gitSummary,
+    projectSummary,
+    envSummary,
+    rulesSummary,
+    treeSummary
+  ].filter((s) => Boolean(s));
   if (sections.length <= 1) return null;
   const full = sections.join("\n");
   if (full.length <= maxChars && Buffer.byteLength(full, "utf8") <= maxBytes) {
@@ -1986,10 +2056,11 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     return Buffer.byteLength(charCapped, "utf8") <= maxBytes ? charCapped : truncateWithByteNotice(charCapped, maxBytes);
   }
   const remainingAfterHeader = maxBytes - headerBytes;
-  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (treeSummary ? 1 : 0);
+  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (rulesSummary ? 1 : 0) + (treeSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount;
   let projectPart = "";
   let envPart = "";
+  let rulesPart = "";
   let gitPart = "";
   let treePart = "";
   let budgetLeft = availableForBodies;
@@ -2021,11 +2092,19 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     );
     budgetLeft -= Buffer.byteLength(gitPart, "utf8");
   }
+  if (rulesSummary && budgetLeft > 0) {
+    const rulesBytes = Buffer.byteLength(rulesSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (rulesBytes + minTreeReserve <= budgetLeft) {
+      rulesPart = rulesSummary;
+      budgetLeft -= rulesBytes;
+    }
+  }
   if (treeSummary && budgetLeft > 0) {
     treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
-  let assembled = [header, gitPart, projectPart, envPart, treePart].filter(Boolean).join("\n");
+  let assembled = [header, gitPart, projectPart, envPart, rulesPart, treePart].filter(Boolean).join("\n");
   if (assembled.length > maxChars) {
     assembled = fitSectionToChars(assembled, maxChars, suffix);
   }
@@ -2295,7 +2374,10 @@ function compareSemver(a, b) {
 }
 var MAX_CHECKSUMS_BYTES = 64 * 1024;
 function parseAutoUpdateMode(raw) {
-  if (!raw) return null;
+  if (typeof raw === "boolean") {
+    return raw ? "auto" : "off";
+  }
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") {
     return "auto";
@@ -2309,7 +2391,7 @@ function parseAutoUpdateMode(raw) {
   return null;
 }
 function parseUpdateChannel(raw) {
-  if (!raw) return null;
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "release" || norm === "stable") return "release";
   if (norm === "main" || norm === "nightly" || norm === "edge") return "main";
@@ -2318,7 +2400,7 @@ function parseUpdateChannel(raw) {
 async function readJsonFile(filePath) {
   try {
     const raw = await fs4.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
     }
@@ -2376,7 +2458,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfgMode = parseAutoUpdateMode(cfg.autoUpdate);
   const mode = envMode ?? cfgMode ?? "notify";
   const envHours = Number.parseFloat(env.AGY_FAST_UPDATE_INTERVAL_HOURS ?? "");
-  const rawHours = Number.isFinite(envHours) && envHours >= 0.01 ? envHours : typeof cfg.checkIntervalHours === "number" && cfg.checkIntervalHours >= 0.01 ? cfg.checkIntervalHours : DEFAULT_CHECK_INTERVAL_HOURS;
+  const rawHours = Number.isFinite(envHours) && envHours >= 0.01 ? envHours : typeof cfg.checkIntervalHours === "number" && Number.isFinite(cfg.checkIntervalHours) && cfg.checkIntervalHours >= 0.01 ? cfg.checkIntervalHours : DEFAULT_CHECK_INTERVAL_HOURS;
   const checkIntervalHours = Math.max(0.01, Math.min(24 * 30, rawHours));
   const envChan = parseUpdateChannel(env.AGY_FAST_UPDATE_CHANNEL);
   const cfgChan = parseUpdateChannel(cfg.channel);
@@ -2387,7 +2469,8 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
-  const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
+  const cfgRepoUrl = typeof cfg.repoUrl === "string" ? cfg.repoUrl.trim() : "";
+  const repoUrl = env.AGY_FAST_REPO?.trim() || cfgRepoUrl || DEFAULT_REPO_URL;
   return {
     mode,
     checkIntervalHours,

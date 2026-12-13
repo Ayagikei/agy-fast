@@ -36,7 +36,12 @@ import {
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  getWorkspaceFileIndexGeneration,
+  storeWorkspaceFileIndex,
+} from "../utils/workspace-cache.js";
 import {
   buildEnclosingSection,
   buildSymbolRegexPattern,
@@ -2260,6 +2265,7 @@ async function runFuzzyQuery(
   if (!isFileTarget && walkRemainingMs <= 0) {
     return "(no files matched before scan budget reached — narrow 'path')";
   }
+  const indexGen = getWorkspaceFileIndexGeneration();
   const walked = isFileTarget
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
     : await walkFiles(searchRoot, {
@@ -2270,6 +2276,29 @@ async function runFuzzyQuery(
         maxDirs: budget.walkMaxDirs,
         dirCache: budget.dirCache,
       });
+  if (
+    !isFileTarget &&
+    !query.fileType &&
+    !query.glob &&
+    !walked.truncated &&
+    !walked.timedOut &&
+    !walked.dirsTruncated
+  ) {
+    const realRootDir = await fs.realpath(searchRoot).catch(() => searchRoot);
+    storeWorkspaceFileIndex(
+      {
+        rootDir: searchRoot,
+        realRootDir,
+        includeHidden,
+        files: walked.files,
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+        createdAtMs: Date.now(),
+      },
+      indexGen,
+    );
+  }
   const candidates = walked.files
     .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
     .filter((rel) => !isFileTarget || matchesCandidate(rel));
@@ -3276,8 +3305,11 @@ async function executeSingleQuery(
     let targetStat;
     try {
       targetStat = await fs.stat(searchRoot);
-    } catch {
-      throw new Error(`Path does not exist: ${queryPath || baseCwd}`);
+    } catch (err) {
+      const hint = isEnoentError(err)
+        ? await formatDidYouMeanSuffix(searchRoot, baseCwd, { allowDirs: true })
+        : "";
+      throw new Error(`Path does not exist: ${queryPath || baseCwd}${hint}`);
     }
 
     if (query.type === "git") {
