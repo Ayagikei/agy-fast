@@ -16774,6 +16774,17 @@ function classifyRgExit2Stderr(stderrText) {
   }
   return { kind: "recoverable", hasPermissionDenied, hasNotFound };
 }
+var DEFAULT_DIR_MAX_FILE_BYTES = 2 * 1024 * 1024;
+var EXPLICIT_TARGET_MAX_FILE_BYTES = 32 * 1024 * 1024;
+function isExplicitLargeFileGlob(glob) {
+  if (!glob || glob.startsWith("!")) return false;
+  return /(?:\.xcstrings\b|localizable\.|strings\.xml\b)/i.test(glob);
+}
+function formatSkippedLargeFileNotice(info) {
+  const sizeMiB = (info.sizeBytes / (1024 * 1024)).toFixed(1);
+  const limitMiB = Math.round(info.limitBytes / (1024 * 1024));
+  return `(skipped: ${info.relPath} is ${sizeMiB} MiB > ${limitMiB} MiB limit; use rg/python via run_command)`;
+}
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternOverride) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -16782,12 +16793,23 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   const matchesType = fileTypeMatcher(query.fileType);
   const fileStat = await fs7.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
+  const useExpandedFileLimit = isFileTarget || isExplicitLargeFileGlob(query.glob);
+  const maxFileBytes = useExpandedFileLimit ? EXPLICIT_TARGET_MAX_FILE_BYTES : DEFAULT_DIR_MAX_FILE_BYTES;
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
       return { files: [], totalMatches: 0, truncated: false };
     }
-    if (fileStat.size > 2 * 1024 * 1024) {
-      return { files: [], totalMatches: 0, truncated: false };
+    if (fileStat.size > maxFileBytes) {
+      return {
+        files: [],
+        totalMatches: 0,
+        truncated: false,
+        skippedLargeFile: {
+          relPath: relativeFile(baseCwd, searchRoot),
+          sizeBytes: fileStat.size,
+          limitBytes: maxFileBytes
+        }
+      };
     }
     if (query.glob) {
       const negated = query.glob.startsWith("!");
@@ -16811,7 +16833,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     }
   }
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
-  const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  const maxFileSizeFlag = useExpandedFileLimit ? "32M" : "2M";
+  const args = ["--no-config", "--no-messages", "--max-filesize", maxFileSizeFlag, "--crlf"];
   if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
     args.push("--hidden");
   }
@@ -17267,13 +17290,30 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     return globNegated ? !matched : matched;
   };
   const stat = await fs7.stat(searchRoot);
+  const useExpandedFileLimit = stat.isFile() || isExplicitLargeFileGlob(positiveGlob);
+  const maxFileBytes = useExpandedFileLimit ? EXPLICIT_TARGET_MAX_FILE_BYTES : DEFAULT_DIR_MAX_FILE_BYTES;
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
   let permissionDeniedCount = 0;
   if (stat.isFile()) {
     const relPosix = toPosixPath(path9.relative(baseCwd, searchRoot)) || path9.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
+    if (!globMatchesFile(relPosix, true)) {
+      targetFiles = [];
+    } else if (stat.size > maxFileBytes) {
+      return {
+        files: [],
+        totalMatches: 0,
+        truncated: false,
+        skippedLargeFile: {
+          relPath: relativeFile(baseCwd, searchRoot),
+          sizeBytes: stat.size,
+          limitBytes: maxFileBytes
+        }
+      };
+    } else {
+      targetFiles = [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }];
+    }
   } else {
     const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
     let ignoreDirs;
@@ -17384,7 +17424,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
           const st = await fs7.stat(absFile);
-          if (st.size > 2 * 1024 * 1024) return null;
+          if (st.size > maxFileBytes) return null;
           const buf = await fs7.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) {
@@ -18556,7 +18596,7 @@ ${out}` };
         const body = res.files.map((fm) => {
           const displayFile = formatMatchedFileHeader(fm);
           return query.outputMode === "count" ? `${displayFile}: ${fm.count} ${!isSymbol && query.multiline ? "matches" : "matching lines"}` : displayFile;
-        }).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
+        }).join("\n") || (res.skippedLargeFile ? formatSkippedLargeFileNotice(res.skippedLargeFile) : res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0 ? `
 ... [truncated; showing ${res.files.length} files${budgetNote}]` : "";
         return { header: header2, text: `${header2}
@@ -18601,7 +18641,7 @@ ${body}${footer}${permNote}` };
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
-      const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
+      const formattedBody = res.files.length === 0 && res.skippedLargeFile ? formatSkippedLargeFileNotice(res.skippedLargeFile) : res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header2}
 ${formattedBody}${permNote}`;
       return {

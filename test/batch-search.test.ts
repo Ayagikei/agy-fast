@@ -3856,4 +3856,51 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("searches >2 MiB explicit single-file targets and *.xcstrings globs while reporting explicit >32 MiB skips instead of (no matches)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-large-xcstrings-"));
+    try {
+      const xcPath = path.join(dir, "Localizable.xcstrings");
+      const fillerLine = `${" ".repeat(4)}"filler_key": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "value": "${"x".repeat(120)}" } } } },\n`;
+      const repeatCount = Math.ceil((2.5 * 1024 * 1024) / fillerLine.length);
+      const xcContent = `{\n${fillerLine.repeat(repeatCount)}    "settings_task_card_progress_style_liquid_wave": { "value": "Liquid Wave" }\n}\n`;
+      await fs.writeFile(xcPath, xcContent, "utf8");
+
+      const hugePath = path.join(dir, "huge.txt");
+      const fh = await fs.open(hugePath, "w");
+      try {
+        await fh.truncate(33 * 1024 * 1024);
+      } finally {
+        await fh.close();
+      }
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              { type: "text", pattern: "settings_task_card_progress_style_liquid_wave", path: "Localizable.xcstrings" },
+              { type: "text", pattern: "settings_task_card_progress_style_liquid_wave", glob: "*.xcstrings" },
+              { type: "text", pattern: "settings_task_card_progress_style_liquid_wave" },
+              { type: "text", pattern: "anything", path: "huge.txt" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false, res.text);
+        const secs = res.text.split("\n\n");
+        assert.equal(secs.length, 4);
+        assert.match(secs[0]!, /Localizable\.xcstrings/);
+        assert.match(secs[0]!, /settings_task_card_progress_style_liquid_wave/);
+        assert.match(secs[1]!, /Localizable\.xcstrings/);
+        assert.match(secs[1]!, /settings_task_card_progress_style_liquid_wave/);
+        // Broad un-targeted dir scan keeps 2 MiB default cap
+        assert.match(secs[2]!, /\(no matches\)/);
+        // Explicit target >32 MiB never lies "(no matches)"
+        assert.match(secs[3]!, /\(skipped: huge\.txt is 33\.0 MiB > 32 MiB limit; use rg\/python via run_command\)/);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
