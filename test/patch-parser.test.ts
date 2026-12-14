@@ -134,3 +134,41 @@ it("delimits CREATE/OVERWRITE bodies containing literal *** headers without writ
   assert.ok(!unclosed.ok);
   assert.match(unclosed.error, /missing CONTENT closing marker/);
 });
+
+it("rejects stray patch markers in raw CREATE/OVERWRITE sections while allowing CONTENT-wrapped or normal markers", async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-patch-stray-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const existing = path.join(cwd, "existing.kt");
+  await fs.writeFile(existing, "val ok = 1\n");
+
+  for (const [patch, marker] of [
+    ["*** CREATE: fresh.kt\npackage demo\n>>>>>>> REPLACE", />>>>>>> REPLACE/],
+    ["*** OVERWRITE: existing.kt\npackage demo\n>>>>>>> REPLACE", />>>>>>> REPLACE/],
+    ["*** FILE: existing.kt\n" + block("val ok = 1", "val ok = 2") + "\n*** CREATE: fresh.kt\nfun f() = 1\n>>>>>>> REPLACE", />>>>>>> REPLACE/],
+    ["*** CREATE: fresh.kt\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE", /<<<<<<< SEARCH/],
+    ["*** OVERWRITE: existing.kt\nbody\n>>>>>>> CONTENT", />>>>>>> CONTENT/],
+  ] as const) {
+    const parsed = parsePatchToEdits(patch);
+    assert.ok(!parsed.ok);
+    assert.match(parsed.error, /unexpected patch marker/);
+    assert.match(parsed.error, marker);
+    assert.match(parsed.error, /CONTENT/);
+    const res = await runApplyEdits({ cwd, patch, bestEffort: true });
+    assert.equal(res.isError, true);
+    assert.equal(await fs.readFile(existing, "utf8"), "val ok = 1\n");
+    await assert.rejects(fs.access(path.join(cwd, "fresh.kt")), { code: "ENOENT" });
+  }
+
+  // Raw CREATE/OVERWRITE still allows normal Markdown headings / git conflict fixtures.
+  const rawSafe = "*** CREATE: notes.md\nTitle\n=======\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n";
+  const rawRes = await runApplyEdits({ cwd, patch: rawSafe });
+  assert.equal(rawRes.isError, false, rawRes.text);
+  assert.equal(await fs.readFile(path.join(cwd, "notes.md"), "utf8"), "Title\n=======\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n");
+
+  // Literal patch markers (including CONTENT closing markers) succeed when wrapped in CONTENT delimiters.
+  const docBody = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n>>>>>>> CONTENT";
+  const wrapped = ["*** CREATE: docs/patch.md", "<<<<<<<< CONTENT", docBody, ">>>>>>>> CONTENT"].join("\n");
+  const wrappedRes = await runApplyEdits({ cwd, patch: wrapped });
+  assert.equal(wrappedRes.isError, false, wrappedRes.text);
+  assert.equal(await fs.readFile(path.join(cwd, "docs/patch.md"), "utf8"), docBody);
+});

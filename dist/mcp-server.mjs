@@ -14,6 +14,7 @@ import path7 from "node:path";
 var header = /^\*\*\* (FILE|CREATE|OVERWRITE):(?:[ \t]+(.*))?$/;
 var opening = /^(<{7,}) SEARCH(?:\s+(.*))?$/;
 var contentOpening = /^(<{7,}) CONTENT$/;
+var strayRawContentMarker = /^(?:<{7,} SEARCH(?:\s+.*)?|>{7,} (?:REPLACE|CONTENT))$/;
 var example = String.raw`Example: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE`;
 function parsePatchToEdits(patch) {
   const lines = patch.replace(/\r\n/g, "\n").split("\n");
@@ -44,7 +45,15 @@ ${example}` });
         continue;
       }
       const start = i;
-      while (i < lines.length && !header.test(markerLine())) i++;
+      while (i < lines.length && !header.test(markerLine())) {
+        const line = markerLine();
+        if (strayRawContentMarker.test(line)) {
+          return fail(
+            `unexpected patch marker '${line}' inside ${section[1]} section (${section[1]} takes raw content with no REPLACE footer; wrap literal markers in <<<<<<< CONTENT ... >>>>>>> CONTENT)`
+          );
+        }
+        i++;
+      }
       const newline = i < lines.length && i > start ? "\n" : "";
       edits.push({ path: path17, create: lines.slice(start, i).join("\n") + newline, overwrite: section[1] === "OVERWRITE" });
       continue;
@@ -24351,7 +24360,7 @@ function buildApplyEditsToolDefinition(compat) {
   };
   return {
     name: "apply_edits",
-    description: "Atomic edits. Prefer patch in lazy mode: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE or *** CREATE: p / *** OVERWRITE: p plus content. SEARCH accepts L10-L25 and ALL. Otherwise use edits. One edits entry per file. Omit line bounds for a unique target. bestEffort skips invalid files; dryRun previews; diff shows changes; verify runs after writes (CI=1). Absolute cwd if no roots/list.",
+    description: "Atomic edits. Prefer patch in lazy mode: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE or *** CREATE: p / *** OVERWRITE: p + raw body (no >>>>>>> REPLACE). SEARCH accepts L10-L25 and ALL. Otherwise use edits. One edits entry per file. Omit line bounds for a unique target. bestEffort skips invalid files; dryRun previews; diff shows changes; verify runs after writes (CI=1). Absolute cwd if no roots/list.",
     inputSchema: {
       type: "object",
       properties: {

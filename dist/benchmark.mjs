@@ -14,6 +14,7 @@ import path from "node:path";
 var header = /^\*\*\* (FILE|CREATE|OVERWRITE):(?:[ \t]+(.*))?$/;
 var opening = /^(<{7,}) SEARCH(?:\s+(.*))?$/;
 var contentOpening = /^(<{7,}) CONTENT$/;
+var strayRawContentMarker = /^(?:<{7,} SEARCH(?:\s+.*)?|>{7,} (?:REPLACE|CONTENT))$/;
 var example = String.raw`Example: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE`;
 function parsePatchToEdits(patch) {
   const lines = patch.replace(/\r\n/g, "\n").split("\n");
@@ -44,7 +45,15 @@ ${example}` });
         continue;
       }
       const start = i;
-      while (i < lines.length && !header.test(markerLine())) i++;
+      while (i < lines.length && !header.test(markerLine())) {
+        const line = markerLine();
+        if (strayRawContentMarker.test(line)) {
+          return fail(
+            `unexpected patch marker '${line}' inside ${section[1]} section (${section[1]} takes raw content with no REPLACE footer; wrap literal markers in <<<<<<< CONTENT ... >>>>>>> CONTENT)`
+          );
+        }
+        i++;
+      }
       const newline = i < lines.length && i > start ? "\n" : "";
       edits.push({ path: path4, create: lines.slice(start, i).join("\n") + newline, overwrite: section[1] === "OVERWRITE" });
       continue;

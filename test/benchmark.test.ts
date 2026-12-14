@@ -998,7 +998,7 @@ describe("benchmark analyzer & CLI", () => {
 
   it("counts hunks, creations and executed verification in lazy patch calls", () => {
     const block = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE";
-    const patch = `*** FILE: a\n${block}\n${block}\n*** CREATE: b\n${block}`;
+    const patch = `*** FILE: a\n${block}\n${block}\n*** CREATE: b\n<<<<<<< CONTENT\n${block}\n>>>>>>> CONTENT`;
     for (const [args, expected] of [[{ patch }, 3], [{ patch, verify: "npm test" }, 4], [{ patch, verify: "npm test", dryRun: true }, 3], [{ patch: "invalid" }, 1]] as const) {
       const steps = parseTranscriptJsonl(JSON.stringify({
         type: "PLANNER_RESPONSE", created_at: "2026-11-20T22:00:01Z",

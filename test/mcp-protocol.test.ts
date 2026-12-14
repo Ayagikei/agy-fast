@@ -398,7 +398,7 @@ describe("MCP Stdio Server end-to-end", () => {
       );
       assert.deepEqual(batchQueryProps?.cwd, { type: "string" });
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
-      const expectedBytes = { standard: { array: 1255, string: 1182 }, minimal: { array: 1149, string: 1127 } };
+      const expectedBytes = { standard: { array: 1274, string: 1201 }, minimal: { array: 1168, string: 1146 } };
       assert.equal(Buffer.byteLength(JSON.stringify(applyTool), "utf8"), expectedBytes[compat][mode]);
       assert.deepEqual((applyTool.inputSchema.properties as Record<string, unknown>).patch, { type: "string" });
       assert.equal(applyTool.inputSchema.required, undefined);

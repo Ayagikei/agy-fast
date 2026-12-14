@@ -341,7 +341,7 @@ function buildApplyEditsToolDefinition(
 
   return {
     name: "apply_edits",
-    description: "Atomic edits. Prefer patch in lazy mode: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE or *** CREATE: p / *** OVERWRITE: p plus content. SEARCH accepts L10-L25 and ALL. Otherwise use edits. One edits entry per file. Omit line bounds for a unique target. bestEffort skips invalid files; dryRun previews; diff shows changes; verify runs after writes (CI=1). Absolute cwd if no roots/list.",
+    description: "Atomic edits. Prefer patch in lazy mode: *** FILE: p\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE or *** CREATE: p / *** OVERWRITE: p + raw body (no >>>>>>> REPLACE). SEARCH accepts L10-L25 and ALL. Otherwise use edits. One edits entry per file. Omit line bounds for a unique target. bestEffort skips invalid files; dryRun previews; diff shows changes; verify runs after writes (CI=1). Absolute cwd if no roots/list.",
     inputSchema: {
       type: "object",
       properties: {
