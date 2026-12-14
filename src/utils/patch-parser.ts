@@ -43,17 +43,20 @@ export function parsePatchToEdits(patch: string): PatchResult {
       const match = opening.exec(markerLine());
       if (!match) return fail("expected a SEARCH block");
       const options: Pick<EditHunk, "startLine" | "endLine" | "replaceAll"> = {};
-      for (const token of match[2]?.split(/\s+/) ?? []) {
+      for (const rawToken of match[2]?.split(/\s+/) ?? []) {
+        const token = rawToken.length >= 2 && rawToken.startsWith("[") && rawToken.endsWith("]")
+          ? rawToken.slice(1, -1)
+          : rawToken;
         if (/^all$/i.test(token)) {
           if (options.replaceAll) return fail("duplicate ALL option");
           options.replaceAll = true;
         } else {
           const range = /^L(\d+)(?:-L?(\d+))?$/i.exec(token);
-          if (!range) return fail(`unknown SEARCH option '${token}'`);
+          if (!range) return fail(`unknown SEARCH option '${rawToken}'`);
           if (options.startLine !== undefined) return fail("duplicate line range");
           options.startLine = Number(range[1]);
           options.endLine = Number(range[2] ?? range[1]);
-          if (options.startLine < 1 || options.endLine < options.startLine) return fail(`invalid line range '${token}'`);
+          if (options.startLine < 1 || options.endLine < options.startLine) return fail(`invalid line range '${rawToken}'`);
         }
       }
       const separator = "=".repeat(match[1]!.length);

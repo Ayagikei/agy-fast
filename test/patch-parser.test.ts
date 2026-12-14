@@ -12,7 +12,17 @@ function block(target: string, replacement: string, options = "", n = 7) {
 }
 
 it("parses exact hunk text and case-insensitive options in either order", () => {
-  for (const [opt, expected] of [[" L10-L25", { startLine: 10, endLine: 25 }], [" L10", { startLine: 10, endLine: 10 }], [" ALL", { replaceAll: true }], [" L10-L30 ALL", { startLine: 10, endLine: 30, replaceAll: true }], [" all l10-30", { startLine: 10, endLine: 30, replaceAll: true }]] as const) {
+  for (const [opt, expected] of [
+    [" L10-L25", { startLine: 10, endLine: 25 }],
+    [" L10", { startLine: 10, endLine: 10 }],
+    [" ALL", { replaceAll: true }],
+    [" L10-L30 ALL", { startLine: 10, endLine: 30, replaceAll: true }],
+    [" all l10-30", { startLine: 10, endLine: 30, replaceAll: true }],
+    [" [ALL]", { replaceAll: true }],
+    [" [L10-L25]", { startLine: 10, endLine: 25 }],
+    [" [L10]", { startLine: 10, endLine: 10 }],
+    [" [L10-L30] [ALL]", { startLine: 10, endLine: 30, replaceAll: true }],
+  ] as const) {
     const patch = "*** FILE: path with spaces   \n" + block(" x  ", "", opt).replace("=======\n", "=======  \n") + "   ";
     assert.deepEqual(parsePatchToEdits(patch), { ok: true, edits: [{ path: "path with spaces", hunks: [{ target: " x  ", replacement: "", ...expected }] }] });
   }
@@ -33,7 +43,7 @@ it("rejects malformed patches with a reason and one-line example", () => {
     [" \n\t", /no patch sections/], ["junk", /header/], ["*** CREATE:   ", /empty section path/],
     [file, /no hunks/], [file + "junk", /expected a SEARCH/], [file + block("", "x"), /empty SEARCH/],
     [file + "<<<<<<< SEARCH\nx\n>>>>>>>< REPLACE", /separator/], [file + "<<<<<<< SEARCH\nx\n=======\ny", /closing/],
-    ...[" L25-L10", " L0", " ALL ALL", " L1 L2", " typo"].map(opt => [file + block("a", "b", opt), /invalid|duplicate|unknown/]),
+    ...[" L25-L10", " L0", " ALL ALL", " L1 L2", " typo", " []", " [ALL", " [ALL] ALL", " [L25-L10]", " [typo]"].map(opt => [file + block("a", "b", opt), /invalid|duplicate|unknown/]),
   ] as [string, RegExp][]) {
     const parsed = parsePatchToEdits(patch);
     assert.ok(!parsed.ok);
