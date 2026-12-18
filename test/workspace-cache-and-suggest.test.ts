@@ -11,6 +11,8 @@ import {
   formatDidYouMeanSuffix,
   suggestSimilarPaths,
 } from "../src/utils/path-suggest.js";
+import { buildEnclosingSection } from "../src/utils/smart-search.js";
+import { extractSymbols } from "../src/tools/outliners/index.js";
 import { buildWorkspaceSnapshot } from "../src/utils/snapshot.js";
 import {
   clearWorkspaceCaches,
@@ -191,6 +193,95 @@ describe("workspace-cache", () => {
         createdAtMs: Date.now() - 10_000,
       });
       assert.equal(getCachedWorkspaceFileIndex(dir, false, Date.now(), 5_000), null);
+    });
+  });
+
+  it("bypasses stale outlines on same-size and different-size replacements during a read", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "worker.ts");
+      const source = (name: string) => `export function ${name}() {\n  return 123;\n}\n`;
+      for (const name of ["newName", "newLongerName"]) {
+        for (const mode of ["enclosing", "symbols"]) {
+          clearWorkspaceCaches();
+          await fs.writeFile(file, source("oldName"));
+          await fs.writeFile(file + ".next", source(name));
+          await runQuickOutline({ cwd: dir, paths: ["worker.ts"] });
+          const original = fs.readFile;
+          fs.readFile = (async (...args: Parameters<typeof original>) => {
+            if (args[0] === file) await fs.rename(file + ".next", file);
+            return original(...args);
+          }) as typeof fs.readFile;
+          try {
+            const result = mode === "symbols"
+              ? await runReadSlices({ cwd: dir, symbols: ["worker.ts::" + name] })
+              : await buildEnclosingSection({
+                  baseCwd: dir, header: "search", scanTruncated: false, useOutlineCache: true,
+                  files: [{ file: "worker.ts", lines: [{ lineNumber: 2, text: "  return 123;", isMatch: true }] }],
+                  extractSymbols,
+                });
+            assert.ok(result.text.includes("function " + name), result.text);
+            assert.doesNotMatch(result.text, /oldName|NOT FOUND/);
+          } finally {
+            fs.readFile = original;
+          }
+          assert.equal(getCachedOutline(file, await fs.stat(file)), null);
+        }
+      }
+    });
+  });
+
+  it("renders GB18030 enclosing text identically with cold and warm outlines", async () => {
+    clearWorkspaceCaches();
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "legacy.md");
+      const chinese = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]); // 中文
+      await fs.writeFile(file, Buffer.concat([Buffer.from("# "), chinese, Buffer.from("\n"), chinese, Buffer.from(" KEY_WORD\n")]));
+      const search = () => runBatchSearch(
+        { cwd: dir, queries: [{ type: "text", pattern: "KEY_WORD", enclosing: true }] },
+        { forceNodeFallback: true },
+      );
+      const cold = await search();
+      assert.match(cold.text, /中文 KEY_WORD/);
+      assert.doesNotMatch(cold.text, /\uFFFD/);
+      clearWorkspaceCaches();
+      await runQuickOutline({ cwd: dir, paths: ["legacy.md"] });
+      assert.equal((await search()).text, cold.text);
+    });
+  });
+
+  it("reuses and populates outline cache in batch_search enclosing mode", async () => {
+    clearWorkspaceCaches();
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "worker.ts");
+      await fs.writeFile(
+        file,
+        "export function computeDelta(a: number, b: number) {\n  const needle = a - b;\n  return needle * 2;\n}\n",
+        "utf8",
+      );
+
+      assert.equal(getWorkspaceCacheStats().outlines, 0);
+      const searchRes = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "text", pattern: "const needle", enclosing: true }],
+      });
+      assert.equal(searchRes.isError, false);
+      assert.match(searchRes.text, /\[function computeDelta L1-L4\]/);
+      assert.equal(getWorkspaceCacheStats().outlines, 1);
+
+      let extractCalls = 0;
+      const cachedRes = await buildEnclosingSection({
+        header: "## Query 1 [text] const needle",
+        baseCwd: dir,
+        files: [{ file: "worker.ts", lines: [{ lineNumber: 2, text: "  const needle = a - b;", isMatch: true }] }],
+        extractSymbols: (fp, content) => {
+          extractCalls += 1;
+          return extractSymbols(fp, content);
+        },
+        scanTruncated: false,
+        useOutlineCache: true,
+      });
+      assert.equal(extractCalls, 0);
+      assert.match(cachedRes.text, /\[function computeDelta L1-L4\]/);
     });
   });
 });

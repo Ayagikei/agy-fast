@@ -24,6 +24,7 @@ export interface CachedFileIndex {
   rootDir: string;
   realRootDir?: string;
   includeHidden: boolean;
+  respectGitignore?: boolean;
   files: string[];
   truncated: boolean;
   timedOut: boolean;
@@ -52,11 +53,15 @@ export function getWorkspaceFileIndexGeneration(): number {
   return fileIndexGeneration;
 }
 
-function fileIndexKey(rootDir: string, includeHidden: boolean): string {
-  return `${normalizeCachePath(rootDir)}\0${includeHidden ? "1" : "0"}`;
+function fileIndexKey(
+  rootDir: string,
+  includeHidden: boolean,
+  respectGitignore = false,
+): string {
+  return `${normalizeCachePath(rootDir)}\0${includeHidden ? "1" : "0"}\0${respectGitignore ? "1" : "0"}`;
 }
 
-function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry): boolean {
+function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry | Stats): boolean {
   if (
     stat.mtimeMs !== entry.mtimeMs ||
     stat.ctimeMs !== entry.ctimeMs ||
@@ -67,6 +72,17 @@ function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry): boolean {
   if (entry.ino !== 0 && stat.ino !== entry.ino) return false;
   if (entry.dev !== 0 && stat.dev !== entry.dev) return false;
   return true;
+}
+
+/** A read spanning an edit may use the bytes it got, but cannot reuse or populate the outline LRU. */
+export async function isStableOutlineRead(
+  absPath: string,
+  before: Stats,
+  bytesRead: number,
+): Promise<boolean> {
+  if (bytesRead !== before.size) return false;
+  const after = await fs.stat(absPath).catch(() => null);
+  return Boolean(after?.isFile() && statMatchesOutline(after, before));
 }
 
 /**
@@ -166,6 +182,11 @@ export function invalidateWorkspaceFileIndexForPath(absPath: string): void {
   }
 }
 
+function isIgnoreConfigBasename(filePath: string): boolean {
+  const base = path.basename(filePath);
+  return base === ".gitignore" || base === ".ignore" || base === ".rgignore";
+}
+
 /** Convenience hook invoked by `apply_edits` after committing files to disk. */
 export function invalidateCachesAfterWrite(
   writtenAbsPaths: readonly string[],
@@ -173,7 +194,7 @@ export function invalidateCachesAfterWrite(
 ): void {
   for (const p of writtenAbsPaths) {
     invalidateCachedOutline(p);
-    if (createdAny) {
+    if (createdAny || isIgnoreConfigBasename(p)) {
       invalidateWorkspaceFileIndexForPath(p);
     }
   }
@@ -184,8 +205,9 @@ export function getCachedWorkspaceFileIndex(
   includeHidden = false,
   nowMs = Date.now(),
   ttlMs = FILE_INDEX_CACHE_TTL_MS,
+  respectGitignore = false,
 ): CachedFileIndex | null {
-  const key = fileIndexKey(rootDir, includeHidden);
+  const key = fileIndexKey(rootDir, includeHidden, respectGitignore);
   const entry = fileIndexCache.get(key);
   if (!entry) return null;
   if (nowMs - entry.createdAtMs > ttlMs) {
@@ -207,7 +229,11 @@ export function storeWorkspaceFileIndex(
   if (expectedGeneration !== undefined && expectedGeneration !== fileIndexGeneration) {
     return;
   }
-  const key = fileIndexKey(entry.rootDir, entry.includeHidden);
+  const key = fileIndexKey(
+    entry.rootDir,
+    entry.includeHidden,
+    entry.respectGitignore ?? false,
+  );
   if (fileIndexCache.has(key)) {
     fileIndexCache.delete(key);
   } else if (fileIndexCache.size >= FILE_INDEX_CACHE_MAX_WORKSPACES) {
@@ -221,6 +247,7 @@ export function storeWorkspaceFileIndex(
 
 export interface WorkspaceFileIndexOptions {
   includeHidden?: boolean;
+  respectGitignore?: boolean;
   maxFiles?: number;
   maxDirs?: number;
   timeoutMs?: number;
@@ -237,15 +264,22 @@ export async function getOrBuildWorkspaceFileIndex(
 ): Promise<CachedFileIndex> {
   const resolvedRoot = path.resolve(rootDir);
   const includeHidden = options.includeHidden ?? false;
+  const respectGitignore = options.respectGitignore ?? false;
   const ttlMs = options.ttlMs ?? FILE_INDEX_CACHE_TTL_MS;
-  const cached = getCachedWorkspaceFileIndex(resolvedRoot, includeHidden, Date.now(), ttlMs);
+  const cached = getCachedWorkspaceFileIndex(
+    resolvedRoot,
+    includeHidden,
+    Date.now(),
+    ttlMs,
+    respectGitignore,
+  );
   if (cached) return cached;
 
   const maxFiles = Math.min(options.maxFiles ?? FILE_INDEX_MAX_FILES, FILE_INDEX_MAX_FILES);
   const maxDirs = Math.min(options.maxDirs ?? FILE_INDEX_MAX_DIRS, FILE_INDEX_MAX_DIRS);
   const timeoutMs = options.timeoutMs ?? 80;
 
-  const baseKey = fileIndexKey(resolvedRoot, includeHidden);
+  const baseKey = fileIndexKey(resolvedRoot, includeHidden, respectGitignore);
   const inFlightKey = `${baseKey}\0${maxFiles}\0${maxDirs}`;
   const existing = inFlightFileIndex.get(inFlightKey);
   if (existing) return existing;
@@ -273,12 +307,14 @@ export async function getOrBuildWorkspaceFileIndex(
         maxFiles,
         maxDirs,
         includeHidden,
+        respectGitignore,
         timeoutMs,
       });
       const index: CachedFileIndex = {
         rootDir: resolvedRoot,
         realRootDir,
         includeHidden,
+        respectGitignore,
         files: walked.files,
         truncated: walked.truncated,
         timedOut: Boolean(walked.timedOut),

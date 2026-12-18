@@ -12,7 +12,11 @@ import {
   detectOversizedWorkspaceRuleFiles,
   formatRuleLimitNotice,
 } from "./utils/snapshot.js";
-import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
+import {
+  isSubagentSession,
+  resolveSessionWorkspaceDir,
+  type SessionIdentityPayload,
+} from "./utils/session-workspace.js";
 import {
   consumeSnapshotUpdateNotice,
   readInstalledVersion,
@@ -23,7 +27,7 @@ import {
   writeUpdateState,
 } from "./utils/updater-core.js";
 
-interface SessionStartPayload {
+interface SessionStartPayload extends SessionIdentityPayload {
   cwd?: string;
   workspacePaths?: string[];
   workspace_paths?: string[];
@@ -191,8 +195,10 @@ async function main(): Promise<void> {
 
     let updateNotice: string | null = null;
     try {
-      const settings = await resolveUpdaterSettings();
-      if (settings.mode !== "off") {
+      const settings = isSubagentSession(payload)
+        ? null
+        : await resolveUpdaterSettings();
+      if (settings && settings.mode !== "off") {
         const [currentVersion, state] = await Promise.all([
           readInstalledVersion(pluginDir),
           readUpdateState(process.env, pluginDir),

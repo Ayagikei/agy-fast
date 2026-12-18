@@ -552,6 +552,20 @@ describe("batch_search", () => {
       "-p",
       "HEAD",
     ]);
+    assert.deepEqual(validateReadonlyGitArgs("worktree list"), ["--no-pager", "worktree", "list"]);
+    assert.deepEqual(validateReadonlyGitArgs("worktree list --porcelain -z"), [
+      "--no-pager",
+      "worktree",
+      "list",
+      "--porcelain",
+      "-z",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("worktree list --verbose"), [
+      "--no-pager",
+      "worktree",
+      "list",
+      "--verbose",
+    ]);
   });
 
   it("rejects mutating git subcommands, bypass flags, and combined short flags", () => {
@@ -643,6 +657,17 @@ describe("batch_search", () => {
       "cat-file --follow-symlinks",
       "cat-file -pt HEAD",
       "cat-file --mailmap=foo -p HEAD",
+      "worktree",
+      "worktree add ../wt",
+      "worktree remove ../wt",
+      "worktree prune",
+      "worktree move a b",
+      "worktree lock ../wt",
+      "worktree unlock ../wt",
+      "worktree repair",
+      "worktree -v list",
+      "worktree list --expire=now",
+      "worktree list extra",
       'log "unterminated',
     ];
     for (const cmd of blocked) {
@@ -1915,7 +1940,7 @@ describe("batch_search", () => {
     const badQueryRes = await runBatchSearch({
       queries: [{ type: "unknown" as never, pattern: "foo" }],
     });
-    assert.equal(badQueryRes.isError, false);
+    assert.equal(badQueryRes.isError, true);
     assert.match(badQueryRes.text, /Example: \{"queries":/);
   });
 
@@ -3900,6 +3925,104 @@ describe("batch_search", () => {
         // Explicit target >32 MiB never lies "(no matches)"
         assert.match(secs[3]!, /\(skipped: huge\.txt is 33\.0 MiB > 32 MiB limit; use rg\/python via run_command\)/);
       }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports per-query cwd alias, soft-clamps contextLines, and flags non-string path/cwd as schema errors", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-query-cwd-"));
+    try {
+      await fs.mkdir(path.join(dir, "sub-a"), { recursive: true });
+      await fs.mkdir(path.join(dir, "sub-b"), { recursive: true });
+      await fs.writeFile(path.join(dir, "sub-a", "a.ts"), "export const ALPHA_KEY = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "sub-b", "leak.ts"), "export const ALPHA_KEY = 999;\n", "utf8");
+      const lines = Array.from({ length: 55 }, (_, idx) => `const row_${idx + 1} = ${idx + 1};`);
+      lines[27] = "export const BETA_KEY = 2;";
+      await fs.writeFile(path.join(dir, "sub-b", "b.ts"), `${lines.join("\n")}\n`, "utf8");
+
+      const aliasRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "ALPHA_KEY", cwd: "sub-a" } as never,
+          { type: "text", pattern: "BETA_KEY", path: "sub-b", cwd: "sub-a" } as never,
+          { type: "text", pattern: "BETA_KEY", cwd: path.join(dir, "sub-b"), contextLines: 50 } as never,
+        ],
+      });
+      assert.equal(aliasRes.isError, false);
+      const sections = aliasRes.text.split("\n\n");
+      assert.equal(sections.length, 3);
+      assert.match(sections[0]!, /in sub-a\).*a\.ts/s);
+      assert.doesNotMatch(sections[0]!, /leak\.ts/);
+      assert.match(sections[1]!, /in sub-b\).*b\.ts/s);
+      assert.match(sections[2]!, /row_8\b/);
+      assert.doesNotMatch(sections[2]!, /\brow_1\b/);
+      assert.doesNotMatch(sections[2]!, /\brow_55\b/);
+
+      const badTypeRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "ALPHA_KEY", cwd: 123 } as never,
+          { type: "text", pattern: "BETA_KEY", path: { dir: "sub-b" } } as never,
+        ],
+      });
+      assert.equal(badTypeRes.isError, true);
+      assert.match(badTypeRes.text, /ERROR:.*Query 'cwd' must be a string path/);
+      assert.match(badTypeRes.text, /ERROR:.*Query 'path' must be a string path/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects all-schema-invalid queries with isError=true (#206) and accepts OpenAI strict-schema null optionals (#237)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-strict-schema-"));
+    try {
+      await fs.writeFile(path.join(dir, "sample.ts"), "export const STRICT_ALPHA = 1;\n", "utf8");
+
+      // #206 Sealmark robust-input probe: array item missing required 'type' must return isError: true
+      const missingType = await runBatchSearch({
+        cwd: dir,
+        queries: [{ pattern: "x" } as never],
+      });
+      assert.equal(missingType.isError, true);
+      assert.match(missingType.text, /Unsupported query type: undefined/);
+
+      // Mixed batch (1 schema-invalid + 1 valid) still returns valid results without failing the batch
+      const mixed = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { pattern: "x" } as never,
+          { type: "text", pattern: "STRICT_ALPHA" },
+        ],
+      });
+      assert.equal(mixed.isError, false);
+      assert.match(mixed.text, /STRICT_ALPHA/);
+
+      // #237 OpenAI strict-schema hosts (Codex / Pi) fill omitted optionals with null
+      const strictNulls = await runBatchSearch({
+        cwd: dir,
+        maxChars: null as unknown as number,
+        queries: [
+          {
+            type: "text",
+            pattern: "STRICT_ALPHA",
+            path: null,
+            cwd: null,
+            glob: null,
+            fileType: null,
+            multiline: null,
+            enclosing: null,
+            caseSensitive: null,
+            outputMode: null,
+            sortBy: null,
+            contextLines: null,
+            maxResults: null,
+          } as never,
+        ],
+      });
+      assert.equal(strictNulls.isError, false, strictNulls.text);
+      assert.match(strictNulls.text, /sample\.ts/);
+      assert.match(strictNulls.text, /STRICT_ALPHA/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

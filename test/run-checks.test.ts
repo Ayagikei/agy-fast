@@ -4549,4 +4549,142 @@ describe("run_checks", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("accepts OpenAI strict-schema null optionals (#237) and rejects invalid outputMode values", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-checks-strict-"));
+    try {
+      const nodeBin = JSON.stringify(process.execPath);
+      const res = await runChecks({
+        cwd: dir,
+        commands: [
+          {
+            name: null as unknown as string,
+            command: `${nodeBin} -e "console.log('STRICT_CHECK_OK')"`,
+            cwd: null as unknown as string,
+            timeoutSec: null as unknown as number,
+          },
+        ],
+        failFast: null as unknown as boolean,
+        outputMode: null as unknown as "compact",
+        concurrency: null as unknown as number,
+        timeoutSec: null as unknown as number,
+        maxChars: null as unknown as number,
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.match(res.text, /Checks: 1\/1 passed/);
+
+      const badMode = await runChecks({
+        cwd: dir,
+        commands: [{ command: `${nodeBin} -e "console.log('x')"` }],
+        outputMode: "verbose" as unknown as "compact",
+      });
+      assert.equal(badMode.isError, true);
+      assert.match(badMode.text, /'outputMode' must be "compact" or "full"/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("collapses PASS stdout first when outputMode='full' overflows with mixed PASS+FAIL, preserving non-overflow and all-PASS full runs", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      // 1. Mixed PASS+FAIL overflow in full mode collapses verbose PASS and gives FAIL >70% of budget
+      const mixedOverflow = await runChecks({
+        outputMode: "full",
+        maxChars: 2400,
+        commands: [
+          {
+            name: "verbose-pass",
+            command: `${nodeBin} -e "for (let i = 0; i < 120; i++) console.log('PASS_NOISE_' + i + '_' + 'p'.repeat(30))"`,
+          },
+          {
+            name: "verbose-fail",
+            command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.error('FAIL_DIAG_' + i + '_' + 'f'.repeat(24)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(mixedOverflow.isError, false);
+      assert.ok(mixedOverflow.text.length <= 2400);
+      assert.match(mixedOverflow.text, /\[PASS\b[^\n]*verbose-pass[^\n]*collapsed/);
+      assert.doesNotMatch(mixedOverflow.text, /PASS_NOISE_0_/);
+      const failIdx = mixedOverflow.text.indexOf("## [FAIL");
+      assert.ok(failIdx > 0, "Expected FAIL section");
+      assert.ok(
+        mixedOverflow.text.length - failIdx >= 1650,
+        `Expected FAIL section to receive >=1650 chars after PASS collapse, got ${mixedOverflow.text.length - failIdx}`,
+      );
+      assert.match(mixedOverflow.text, /Tip: omit outputMode \(defaults to "compact"\)/);
+
+      // 2. Non-overflow mixed PASS+FAIL in full mode keeps PASS stdout intact
+      const mixedFits = await runChecks({
+        outputMode: "full",
+        maxChars: 4000,
+        commands: [
+          { name: "warn-pass", command: `${nodeBin} -e "console.log('EXIT0_WARNING_VISIBLE')"` },
+          { name: "small-fail", command: `${nodeBin} -e "console.error('SMALL_FAIL'); process.exit(1)"` },
+        ],
+      });
+      assert.match(mixedFits.text, /EXIT0_WARNING_VISIBLE/);
+      assert.match(mixedFits.text, /SMALL_FAIL/);
+
+      // 3. All-PASS overflow in full mode keeps water-filled PASS output (exit-0 warning mode)
+      const allPassOverflow = await runChecks({
+        outputMode: "full",
+        maxChars: 1400,
+        commands: [
+          { name: "p1", command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('P1_WARN_' + i)"` },
+          { name: "p2", command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('P2_WARN_' + i)"` },
+        ],
+      });
+      assert.match(allPassOverflow.text, /P1_WARN_0/);
+      assert.match(allPassOverflow.text, /P2_WARN_0/);
+
+      // A full batch of PASS summaries must leave room for the failure body.
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-full-collapse-"));
+      try {
+        await fs.writeFile(path.join(dir, "noisy.mjs"), 'console.log("P".repeat(200));\n', "utf8");
+        await fs.writeFile(path.join(dir, "fail.mjs"), 'console.error("FAIL_DIAG"); process.exit(1);\n', "utf8");
+
+        const tightRes = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 520,
+          commands: [
+            ...Array.from({ length: 11 }, (_, idx) => ({
+              name: `p${idx + 1}`,
+              command: "node noisy.mjs",
+            })),
+            { name: "fail", command: "node fail.mjs" },
+          ],
+        });
+        assert.ok(tightRes.text.length <= 520);
+        assert.match(tightRes.text, /FAIL_DIAG/);
+        assert.doesNotMatch(tightRes.text, /\$ node noisy\.mjs/);
+        assert.doesNotMatch(tightRes.text, /\npass/);
+
+        const multipleFailures = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 600,
+          commands: [
+            { name: "first", command: "node fail.mjs" },
+            ...Array.from({ length: 10 }, (_, idx) => ({
+              name: `pass-${idx}-${"检查".repeat(60)}`,
+              command: "node noisy.mjs",
+            })),
+            { name: "last", command: "node fail.mjs" },
+          ],
+        });
+        assert.ok(multipleFailures.text.length <= 600);
+        assert.equal(multipleFailures.text.match(/FAIL_DIAG/g)?.length, 2, multipleFailures.text);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
 });
