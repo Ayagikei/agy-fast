@@ -4641,11 +4641,42 @@ describe("run_checks", () => {
       assert.match(allPassOverflow.text, /P1_WARN_0/);
       assert.match(allPassOverflow.text, /P2_WARN_0/);
 
-      // A full batch of PASS summaries must leave room for the failure body.
+      // 4. Collapsed PASS reports actual output bytes (not header + command echo), collapses long silent PASS,
+      //    never re-injects `$ cmd` under tight secondary truncation, and avoids char-inflating CJK collapses.
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-full-collapse-"));
       try {
+        await fs.writeFile(path.join(dir, "cjk.mjs"), 'process.stdout.write("一二三四五六七八九十\\n");\n', "utf8");
         await fs.writeFile(path.join(dir, "noisy.mjs"), 'console.log("P".repeat(200));\n', "utf8");
         await fs.writeFile(path.join(dir, "fail.mjs"), 'console.error("FAIL_DIAG"); process.exit(1);\n', "utf8");
+
+        const accurateBytes = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 550,
+          commands: [
+            {
+              name: "tiny-out-long-cmd",
+              command: `${nodeBin} -e "/* ${"x".repeat(220)} */ console.log('ok')"`,
+            },
+            {
+              name: "silent-long-cmd",
+              command: `${nodeBin} -e "/* ${"y".repeat(220)} */"`,
+            },
+            {
+              name: "big-fail",
+              command: `${nodeBin} -e "console.error('E'.repeat(600)); process.exit(1)"`,
+            },
+          ],
+        });
+        assert.match(
+          accurateBytes.text,
+          /## \[PASS\] tiny-out-long-cmd \(\d+ms\): passed \(2 B output collapsed\)/,
+        );
+        assert.match(
+          accurateBytes.text,
+          /## \[PASS\] silent-long-cmd \(\d+ms\): passed \(no output\)/,
+        );
+        assert.doesNotMatch(accurateBytes.text, /yyyyyyyy/);
 
         const tightRes = await runChecks({
           cwd: dir,
@@ -4679,6 +4710,21 @@ describe("run_checks", () => {
         });
         assert.ok(multipleFailures.text.length <= 600);
         assert.equal(multipleFailures.text.match(/FAIL_DIAG/g)?.length, 2, multipleFailures.text);
+
+        const cjkCharOverflow = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 600,
+          commands: [
+            { name: "c", command: "node cjk.mjs" },
+            {
+              name: "f",
+              command: `${nodeBin} -e "console.error('F'.repeat(700)); process.exit(1)"`,
+            },
+          ],
+        });
+        assert.ok(cjkCharOverflow.text.length <= 600);
+        assert.match(cjkCharOverflow.text, /一二三四五六七八九十/);
       } finally {
         await fs.rm(dir, { recursive: true, force: true });
       }

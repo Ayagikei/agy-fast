@@ -515,6 +515,53 @@ describe("path-suggest", () => {
       }
     });
   });
+
+  it("fails closed on non-directory/invalid ancestor paths and allows ..-prefixed filenames (#243)", async () => {
+    clearWorkspaceCaches();
+    await withTempDir(async (outer) => {
+      const ws = path.join(outer, "ws");
+      const outside = path.join(outer, "outside");
+      await fs.mkdir(ws, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+      await fs.writeFile(path.join(ws, "credential.env"), "LOCAL=1\n");
+      await fs.writeFile(path.join(ws, "blocker-file"), "not-a-dir\n");
+      await fs.writeFile(path.join(ws, "..config.ts"), "export const dotdot = true;\n");
+      await fs.writeFile(path.join(outside, "secret.txt"), "SECRET=1\n");
+
+      // Direct and nested paths through a regular file must fail closed without Tier 2 fallback
+      assert.deepEqual(
+        await suggestSimilarPaths(path.join(ws, "blocker-file", "credential.env"), ws),
+        [],
+      );
+      assert.deepEqual(
+        await suggestSimilarPaths(path.join(ws, "blocker-file", "sub", "credential.env"), ws),
+        [],
+      );
+
+      // Symlink-to-outside-file used as an ancestor dir must fail closed without leaking workspace siblings
+      let symlinkCreated = false;
+      try {
+        await fs.symlink(path.join(outside, "secret.txt"), path.join(ws, "escape-link"), "file");
+        symlinkCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EPERM" && code !== "EACCES") throw err;
+      }
+      if (symlinkCreated) {
+        assert.deepEqual(
+          await suggestSimilarPaths(path.join(ws, "escape-link", "sub", "credential.env"), ws),
+          [],
+        );
+      }
+
+      // ..-prefixed filenames inside workspace root are valid targets, not parent escapes
+      const dotdotSuggestions = await suggestSimilarPaths(path.join(ws, "..confg.ts"), ws);
+      assert.ok(
+        dotdotSuggestions.includes("..config.ts"),
+        `expected ..config.ts in ${JSON.stringify(dotdotSuggestions)}`,
+      );
+    });
+  });
 });
 
 describe("snapshot nested rules index", () => {

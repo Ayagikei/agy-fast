@@ -1823,6 +1823,13 @@ describe("agy-fast --cli direct runner", () => {
     );
     assert.equal(
       shouldCliExitNonZero("read_slices", {
+        text: "## Symbols: src/math.ts (10 lines)\n--- Symbol 'foo'bar' NOT FOUND ---\nAvailable symbols: add(L1)",
+        isError: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCliExitNonZero("read_slices", {
         text: "## Symbols: src/math.ts (10 lines)\n--- [function] add L1-L3 (of 10) ---\n1: export function add() {}\n--- Symbol 'Nope' NOT FOUND ---\nAvailable symbols: add(L1)",
         isError: false,
       }),
@@ -1847,6 +1854,14 @@ describe("agy-fast --cli direct runner", () => {
       { cwd: symDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out2, stderr: err2 },
     );
     assert.equal(codeMissingSym, 1);
+
+    const out2b = new PassThrough();
+    const err2b = new PassThrough();
+    const codeMissingQuotedSym = await runAgyFastCli(
+      ["slice", "--cwd", symDir, "--symbol", "ok.ts::foo'bar"],
+      { cwd: symDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out2b, stderr: err2b },
+    );
+    assert.equal(codeMissingQuotedSym, 1);
 
     const out3 = new PassThrough();
     const err3 = new PassThrough();

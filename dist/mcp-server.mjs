@@ -6334,7 +6334,11 @@ var GENERIC_TOKENS = /* @__PURE__ */ new Set([
 ]);
 function isWithinResolvedDir(rootDir, candidatePath) {
   const rel = path6.relative(rootDir, candidatePath);
-  return rel !== "" && !rel.startsWith("..") && !path6.isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
+}
+function isSameOrWithinResolvedDir(rootDir, candidatePath) {
+  const rel = path6.relative(rootDir, candidatePath);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
 }
 function stripExt(name) {
   const idx = name.lastIndexOf(".");
@@ -6494,14 +6498,16 @@ async function resolveSafeSymlinkCandidate(absEntryPath, realCwd, allowDirs) {
 async function resolveNearestAncestorRealpath(startDir, resolvedCwd) {
   let cur = startDir;
   let exact = true;
-  while (cur === resolvedCwd || isWithinResolvedDir(resolvedCwd, cur)) {
+  while (isSameOrWithinResolvedDir(resolvedCwd, cur)) {
     try {
       const rp = await fs6.realpath(cur);
+      const st = await fs6.stat(rp);
+      if (!st.isDirectory()) return null;
       return { exactExists: exact, realPath: rp };
     } catch (err) {
       if (!isEnoentError(err)) return null;
       exact = false;
-      if (cur === resolvedCwd) return null;
+      if (path6.relative(resolvedCwd, cur) === "") return null;
       const next = path6.dirname(cur);
       if (next === cur) return null;
       cur = next;
@@ -6535,7 +6541,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   }
   const parentDir = path6.dirname(resolvedTarget);
   const ancestorInfo = await resolveNearestAncestorRealpath(parentDir, resolvedCwd);
-  if (ancestorInfo && ancestorInfo.realPath !== realCwd && !isWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
+  if (!ancestorInfo || !isSameOrWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
     return [];
   }
   const tier1Candidates = [];
@@ -21954,6 +21960,7 @@ ${watchHint}` : baseBody;
     return {
       notRun: false,
       isFailFastStop: false,
+      isCollapsedPass: false,
       passed: Boolean(passed),
       spec,
       echoCmd,
@@ -22092,7 +22099,9 @@ ${watchHint}` } : rawPrepared;
       });
       const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const needsFailFastCollapse = initialRawChars > availChars || initialRawBytes > availBytes;
+      const overflowChars = initialRawChars > availChars;
+      const overflowBytes = initialRawBytes > availBytes;
+      const needsFailFastCollapse = overflowChars || overflowBytes;
       const failures = initialRawEntries.map(
         (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed
       );
@@ -22110,15 +22119,23 @@ ${watchHint}` } : rawPrepared;
             byteSize: Buffer.byteLength(compactLine, "utf8")
           };
         }
-        if (hasFullFailure && !entry.notRun && !entry.isFailFastStop && entry.passed && entry.rawBody !== "(no output)") {
-          const compactPass = `${entry.headerLine}: passed (${entry.byteSize} B output collapsed)`;
+        if (hasFullFailure && !entry.notRun && !entry.isFailFastStop && entry.passed) {
+          const hasOutput = entry.rawBody !== "(no output)";
+          const outputBytes = hasOutput ? Buffer.byteLength(entry.rawBody, "utf8") : 0;
+          const compactBody = hasOutput ? `passed (${outputBytes} B output collapsed)` : "passed (no output)";
+          const compactPass = `${entry.headerLine}: ${compactBody}`;
           const compactPassBytes = Buffer.byteLength(compactPass, "utf8");
-          if (compactPass.length < entry.charSize || compactPassBytes < entry.byteSize) {
+          const shrinksChars = compactPass.length < entry.charSize;
+          const shrinksBytes = compactPassBytes < entry.byteSize;
+          if (shrinksChars || overflowBytes && !overflowChars && shrinksBytes) {
             truncated = true;
-            fullModeTruncated = true;
+            if (hasOutput) {
+              fullModeTruncated = true;
+            }
             return {
               ...entry,
-              rawBody: `passed (${entry.byteSize} B output collapsed)`,
+              isCollapsedPass: true,
+              rawBody: compactBody,
               fullBlock: compactPass,
               charSize: compactPass.length,
               byteSize: compactPassBytes
@@ -22164,7 +22181,7 @@ ${watchHint}` } : rawPrepared;
         }
         truncated = true;
         fullModeTruncated = true;
-        if (entry.isFailFastStop || hasFullFailure && entry.passed) {
+        if (entry.isFailFastStop || entry.isCollapsedPass || hasFullFailure && entry.passed) {
           return fit(entry.headerLine);
         }
         let prefix = formatCmdHeaderPrefix(
@@ -23621,7 +23638,7 @@ function isOutlineOrSliceErrorSection(sec) {
   if (/^## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: /.test(sec)) {
     return true;
   }
-  if (/^## Symbols: [^\n]*\n--- Symbol '[^'\n]+' NOT FOUND ---/.test(sec) && !SYMBOLS_VALID_BLOCK_RE.test(sec)) {
+  if (/^## Symbols: [^\n]*\n--- Symbol '[^\n]+' NOT FOUND ---/.test(sec) && !SYMBOLS_VALID_BLOCK_RE.test(sec)) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);

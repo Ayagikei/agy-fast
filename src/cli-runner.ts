@@ -1342,7 +1342,7 @@ function isOutlineOrSliceErrorSection(sec: string): boolean {
     return true;
   }
   if (
-    /^## Symbols: [^\n]*\n--- Symbol '[^'\n]+' NOT FOUND ---/.test(sec) &&
+    /^## Symbols: [^\n]*\n--- Symbol '[^\n]+' NOT FOUND ---/.test(sec) &&
     !SYMBOLS_VALID_BLOCK_RE.test(sec)
   ) {
     return true;
