@@ -21,8 +21,11 @@ function parsePatchToEdits(patch) {
   const edits = [];
   let i = 0;
   const markerLine = () => lines[i].trimEnd();
-  const fail = (reason) => ({ ok: false, error: `Error: patch line ${Math.min(i + 1, lines.length)}: ${reason}.
-${example}` });
+  const fail = (reason, lineNum) => ({
+    ok: false,
+    error: `Usage error (invalid patch syntax from caller, not a plugin failure; 0 files modified \u2014 fix the patch text and retry): patch line ${lineNum ?? Math.min(i + 1, lines.length)}: ${reason}.
+${example}`
+  });
   while (i < lines.length) {
     if (!markerLine()) {
       i++;
@@ -92,11 +95,35 @@ ${example}` });
       const target = lines.slice(start, i).join("\n");
       if (!target) return fail("empty SEARCH block");
       const middle = ++i;
+      let mergedClosingLine;
+      let strayHeaderLine;
       while (i < lines.length && markerLine() !== closing) {
-        if (opening.exec(markerLine())?.[1] === match[1]) return fail("missing REPLACE closing marker");
+        const cur = markerLine();
+        if (opening.exec(cur)?.[1] === match[1]) {
+          if (mergedClosingLine !== void 0) {
+            return fail("missing newline after REPLACE closing marker", mergedClosingLine);
+          }
+          if (strayHeaderLine !== void 0) {
+            return fail("missing REPLACE closing marker before next section header", strayHeaderLine);
+          }
+          return fail("missing REPLACE closing marker");
+        }
+        if (mergedClosingLine === void 0 && cur.startsWith(closing)) {
+          mergedClosingLine = i + 1;
+        } else if (strayHeaderLine === void 0 && header.test(cur)) {
+          strayHeaderLine = i + 1;
+        }
         i++;
       }
-      if (i === lines.length) return fail("missing REPLACE closing marker");
+      if (i === lines.length) {
+        if (mergedClosingLine !== void 0) {
+          return fail("missing newline after REPLACE closing marker", mergedClosingLine);
+        }
+        if (strayHeaderLine !== void 0) {
+          return fail("missing REPLACE closing marker before next section header", strayHeaderLine);
+        }
+        return fail("missing REPLACE closing marker");
+      }
       hunks.push({ target, replacement: lines.slice(middle, i).join("\n"), ...options });
       i++;
     }

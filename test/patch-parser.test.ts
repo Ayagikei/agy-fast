@@ -43,14 +43,31 @@ it("rejects malformed patches with a reason and one-line example", () => {
     [" \n\t", /no patch sections/], ["junk", /header/], ["*** CREATE:   ", /empty section path/],
     [file, /no hunks/], [file + "junk", /expected a SEARCH/], [file + block("", "x"), /empty SEARCH/],
     [file + "<<<<<<< SEARCH\nx\n>>>>>>>< REPLACE", /separator/], [file + "<<<<<<< SEARCH\nx\n=======\ny", /closing/],
+    [file + "<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE*** FILE: b\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE", /patch line 6: missing newline after REPLACE closing marker/],
+    [file + "<<<<<<< SEARCH\nx\n=======\n*** FILE: b\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE", /patch line 5: missing REPLACE closing marker before next section header/],
     ...[" L25-L10", " L0", " ALL ALL", " L1 L2", " typo", " []", " [ALL", " [ALL] ALL", " [L25-L10]", " [typo]"].map(opt => [file + block("a", "b", opt), /invalid|duplicate|unknown/]),
   ] as [string, RegExp][]) {
     const parsed = parsePatchToEdits(patch);
     assert.ok(!parsed.ok);
+    assert.match(parsed.error, /^Usage error \(invalid patch syntax from caller, not a plugin failure; 0 files modified/);
     assert.match(parsed.error, message);
     assert.match(parsed.error, /\nExample: .*SEARCH.*REPLACE$/);
     assert.equal(countPatchLogicalOps(patch), 0);
   }
+
+  // Legitimate REPLACE block editing a doc containing literal `*** FILE:` still succeeds when properly closed.
+  const docEdit = parsePatchToEdits([
+    "*** FILE: README.md",
+    "<<<<<<< SEARCH",
+    "old guide",
+    "=======",
+    "*** FILE: example.ts",
+    ">>>>>>> REPLACE",
+  ].join("\n"));
+  assert.deepEqual(docEdit, {
+    ok: true,
+    edits: [{ path: "README.md", hunks: [{ target: "old guide", replacement: "*** FILE: example.ts" }] }],
+  });
 });
 
 it("uses existing atomic editing, preview, verify and partial-write behavior", async t => {

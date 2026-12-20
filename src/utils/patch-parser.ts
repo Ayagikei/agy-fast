@@ -13,7 +13,10 @@ export function parsePatchToEdits(patch: string): PatchResult {
   const edits: FileEdit[] = [];
   let i = 0;
   const markerLine = () => lines[i]!.trimEnd();
-  const fail = (reason: string): PatchResult => ({ ok: false, error: `Error: patch line ${Math.min(i + 1, lines.length)}: ${reason}.\n${example}` });
+  const fail = (reason: string, lineNum?: number): PatchResult => ({
+    ok: false,
+    error: `Usage error (invalid patch syntax from caller, not a plugin failure; 0 files modified — fix the patch text and retry): patch line ${lineNum ?? Math.min(i + 1, lines.length)}: ${reason}.\n${example}`,
+  });
   while (i < lines.length) {
     if (!markerLine()) { i++; continue; }
     const section = header.exec(markerLine());
@@ -79,11 +82,35 @@ export function parsePatchToEdits(patch: string): PatchResult {
       const target = lines.slice(start, i).join("\n");
       if (!target) return fail("empty SEARCH block");
       const middle = ++i;
+      let mergedClosingLine: number | undefined;
+      let strayHeaderLine: number | undefined;
       while (i < lines.length && markerLine() !== closing) {
-        if (opening.exec(markerLine())?.[1] === match[1]) return fail("missing REPLACE closing marker");
+        const cur = markerLine();
+        if (opening.exec(cur)?.[1] === match[1]) {
+          if (mergedClosingLine !== undefined) {
+            return fail("missing newline after REPLACE closing marker", mergedClosingLine);
+          }
+          if (strayHeaderLine !== undefined) {
+            return fail("missing REPLACE closing marker before next section header", strayHeaderLine);
+          }
+          return fail("missing REPLACE closing marker");
+        }
+        if (mergedClosingLine === undefined && cur.startsWith(closing)) {
+          mergedClosingLine = i + 1;
+        } else if (strayHeaderLine === undefined && header.test(cur)) {
+          strayHeaderLine = i + 1;
+        }
         i++;
       }
-      if (i === lines.length) return fail("missing REPLACE closing marker");
+      if (i === lines.length) {
+        if (mergedClosingLine !== undefined) {
+          return fail("missing newline after REPLACE closing marker", mergedClosingLine);
+        }
+        if (strayHeaderLine !== undefined) {
+          return fail("missing REPLACE closing marker before next section header", strayHeaderLine);
+        }
+        return fail("missing REPLACE closing marker");
+      }
       hunks.push({ target, replacement: lines.slice(middle, i).join("\n"), ...options });
       i++;
     }
