@@ -189,3 +189,76 @@ it("rejects stray patch markers in raw CREATE/OVERWRITE sections while allowing 
   assert.equal(wrappedRes.isError, false, wrappedRes.text);
   assert.equal(await fs.readFile(path.join(cwd, "docs/patch.md"), "utf8"), docBody);
 });
+
+it("rejects ambiguous duplicate separators (e.g. Git conflict ======= with 7-char markers) and succeeds with 8-char delimiters", async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-patch-conflict-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const conflictFile = path.join(cwd, "SettingsPage.kt");
+  const conflictContent = [
+    "fun load() {",
+    "<<<<<<< HEAD",
+    "    val mode = 1",
+    "=======",
+    "    val mode = 2",
+    ">>>>>>> release/1.15.0",
+    "}",
+    "",
+  ].join("\n");
+  await fs.writeFile(conflictFile, conflictContent, "utf8");
+
+  // 1. 7-char patch delimiters collide with Git's 7-char `=======` and must fail closed (0 files written).
+  const collidedPatch = [
+    "*** FILE: SettingsPage.kt",
+    "<<<<<<< SEARCH",
+    "<<<<<<< HEAD",
+    "    val mode = 1",
+    "=======",
+    "    val mode = 2",
+    ">>>>>>> release/1.15.0",
+    "=======",
+    "    val mode = 3",
+    ">>>>>>> REPLACE",
+  ].join("\n");
+  const collided = parsePatchToEdits(collidedPatch);
+  assert.ok(!collided.ok);
+  assert.match(collided.error, /^Usage error \(invalid patch syntax from caller, not a plugin failure; 0 files modified/);
+  assert.match(collided.error, /patch line 8: ambiguous '=======' separator/);
+  assert.match(collided.error, /8\+ delimiter chars/);
+  const collidedRes = await runApplyEdits({ cwd, patch: collidedPatch, bestEffort: true });
+  assert.equal(collidedRes.isError, true);
+  assert.equal(await fs.readFile(conflictFile, "utf8"), conflictContent);
+
+  // 2. Unclosed hunk followed by another SEARCH hunk still reports missing REPLACE closing marker (not ambiguous separator).
+  const unclosedTwoHunks = [
+    "*** FILE: SettingsPage.kt",
+    "<<<<<<< SEARCH",
+    "a",
+    "=======",
+    "b",
+    "<<<<<<< SEARCH",
+    "c",
+    "=======",
+    "d",
+    ">>>>>>> REPLACE",
+  ].join("\n");
+  const unclosedParsed = parsePatchToEdits(unclosedTwoHunks);
+  assert.ok(!unclosedParsed.ok);
+  assert.match(unclosedParsed.error, /missing REPLACE closing marker/);
+
+  // 3. Using 8-char delimiters resolves the Git conflict cleanly without ambiguity.
+  const safePatch = [
+    "*** FILE: SettingsPage.kt",
+    "<<<<<<<< SEARCH",
+    "<<<<<<< HEAD",
+    "    val mode = 1",
+    "=======",
+    "    val mode = 2",
+    ">>>>>>> release/1.15.0",
+    "========",
+    "    val mode = 3",
+    ">>>>>>>> REPLACE",
+  ].join("\n");
+  const safeRes = await runApplyEdits({ cwd, patch: safePatch });
+  assert.equal(safeRes.isError, false, safeRes.text);
+  assert.equal(await fs.readFile(conflictFile, "utf8"), "fun load() {\n    val mode = 3\n}\n");
+});

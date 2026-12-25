@@ -97,6 +97,7 @@ ${example}`
       const middle = ++i;
       let mergedClosingLine;
       let strayHeaderLine;
+      let ambiguousSepLine;
       while (i < lines.length && markerLine() !== closing) {
         const cur = markerLine();
         if (opening.exec(cur)?.[1] === match[1]) {
@@ -112,6 +113,8 @@ ${example}`
           mergedClosingLine = i + 1;
         } else if (strayHeaderLine === void 0 && header.test(cur)) {
           strayHeaderLine = i + 1;
+        } else if (ambiguousSepLine === void 0 && cur === separator) {
+          ambiguousSepLine = i + 1;
         }
         i++;
       }
@@ -123,6 +126,13 @@ ${example}`
           return fail("missing REPLACE closing marker before next section header", strayHeaderLine);
         }
         return fail("missing REPLACE closing marker");
+      }
+      if (ambiguousSepLine !== void 0) {
+        const nextLen = match[1].length + 1;
+        return fail(
+          `ambiguous '${separator}' separator inside SEARCH/REPLACE block (content contains a literal '${separator}', e.g. Git conflict markers; retry with ${nextLen}+ delimiter chars such as ${"<".repeat(nextLen)} SEARCH / ${"=".repeat(nextLen)} / ${">".repeat(nextLen)} REPLACE)`,
+          ambiguousSepLine
+        );
       }
       hunks.push({ target, replacement: lines.slice(middle, i).join("\n"), ...options });
       i++;
