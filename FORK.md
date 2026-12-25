@@ -15,7 +15,7 @@ Based on upstream `INK-Q/agy-fast` `v0.3.5` (`190a352`), tailored for Antigravit
    - Narrowed `run_checks` to tests/builds/lints/pass-fail checks and directed parallel full-stdout CLI queries to `parallel run_command`.
 4. **Prevent blind `1-800` dumps on unknown/large files (addresses upstream #194)**
    - Updated `rules/AGENTS.md` so whole-file `read_file` applies only to **known** `<=800`-line files; unknown-length or large files route to `batch_search` (`symbol`/`enclosing`) or `quick_outline(mode: "skeleton")` first.
-   - Aligned Rule 3 with mobile UI pixel-accurate visual checks and slimmed non-essential boilerplate.
+   - Removed upstream Rule 3 (delegating screenshot/image inspection to text-only subagents) so the main session always inspects visual/UI images directly without aesthetic degradation.
 5. **KMP / Kotlin / Swift specializations**
    - Added `DerivedData`, `Pods`, `.swiftpm`, `.kotlin`, `.cxx`, `xcuserdata` to `DEFAULT_IGNORE_DIRS`.
    - Strengthened `src/tools/outliners/c-like.ts` and `src/tools/outliners/skeleton.ts` for Kotlin (`object`, `data object`, `companion object`, `fun interface`, `value`/`inline`/`annotation`/`expect`/`actual`/`inner`, braced `= withContext(...) { ... }` expression bodies) and Swift (`actor`, `extension`, `class func`, `init`/`deinit`, large `struct` with methods, trailing-lambda noise suppression), and exposed `Kotlin/Swift` in `quick_outline` / `read_slices` descriptions.

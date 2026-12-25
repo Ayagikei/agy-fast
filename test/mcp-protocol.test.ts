@@ -2712,13 +2712,13 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.match(rangedRow, /`<=200` pinpoint/);
     assert.match(rangedRow, /`400–800` contiguous/);
 
-    // 3. Rule 2 and Rule 6 must not tell agents/subagents to slice <=800-line files to <=200 lines
+    // 3. Rule 2 and Subagents rule must not tell agents/subagents to slice <=800-line files to <=200 lines
     assert.match(agentsMd, /unknown-length[^\n]+`quick_outline\(mode: "skeleton"\)` first, then fetch exact ranges/);
-    const rule6Line = agentsMd.split(/\r?\n/).find((line) => line.startsWith("6. "));
-    assert.ok(rule6Line, "Expected Rule 6 subagent & swarm worker brief line");
-    assert.doesNotMatch(rule6Line, /parallel ranged `read_file` \(`<=200` lines\)/);
+    const subagentRuleLine = agentsMd.split(/\r?\n/).find((line) => /^\d+\.\s+\*\*Subagents\b/.test(line));
+    assert.ok(subagentRuleLine, "Expected Subagents brief rule line");
+    assert.doesNotMatch(subagentRuleLine, /parallel ranged `read_file` \(`<=200` lines\)/);
     assert.match(
-      rule6Line,
+      subagentRuleLine,
       /parallel `read_file` \(whole if known `<=800` lines; ranged otherwise\)/,
     );
   });
