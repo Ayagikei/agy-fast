@@ -1486,8 +1486,72 @@ ${listMsg}
   }
   return { ok: true, version: manifest.version };
 }
+async function assertManagedCopiedPluginDir(pluginDir) {
+  const resolved = path3.resolve(pluginDir);
+  let dirStat;
+  try {
+    dirStat = await fs3.lstat(resolved);
+  } catch (err) {
+    const code = err?.code;
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': ${code === "ENOENT" ? "directory does not exist" : String(err)}`
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to update '${resolved}': target is not a regular plugin directory.`);
+  }
+  const manifestPath = path3.join(resolved, "plugin.json");
+  let manifestStat;
+  try {
+    manifestStat = await fs3.lstat(manifestPath);
+  } catch {
+    throw new Error(`Refusing to update unmanaged directory '${resolved}': missing plugin.json.`);
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new Error(`Refusing to update '${resolved}': plugin.json is not a regular file.`);
+  }
+  const manifest = await readJsonFile(manifestPath);
+  if (manifest?.name !== "agy-fast") {
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': plugin.json does not belong to agy-fast.`
+    );
+  }
+}
+async function assertNoSymlinkUnderRoot(rootDir, targetPath) {
+  const resolvedRoot = path3.resolve(rootDir);
+  const resolvedTarget = path3.resolve(targetPath);
+  try {
+    const rootStat = await fs3.lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${resolvedRoot}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const rel = path3.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside target directory '${resolvedRoot}': ${resolvedTarget}`);
+  }
+  let cur = resolvedRoot;
+  for (const seg of rel.split(path3.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path3.join(cur, seg);
+    try {
+      const st = await fs3.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
 async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
-  await fs3.mkdir(dstRoot, { recursive: true });
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
   const toCopy = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
@@ -1496,6 +1560,11 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
     }
   }
   toCopy.push("plugin.json");
+  for (const rel of toCopy) {
+    await assertNoSymlinkUnderRoot(srcRoot, path3.join(srcRoot, rel));
+    await assertNoSymlinkUnderRoot(dstRoot, path3.join(dstRoot, rel));
+  }
+  await fs3.mkdir(dstRoot, { recursive: true });
   let seq = 0;
   for (const rel of toCopy) {
     const src = path3.join(srcRoot, rel);
@@ -1513,6 +1582,7 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
       await fs3.rename(tmp, dst);
     } catch {
       try {
+        await assertNoSymlinkUnderRoot(dstRoot, dst);
         await fs3.copyFile(tmp, dst);
       } finally {
         await fs3.rm(tmp, { force: true }).catch(() => {
@@ -1602,6 +1672,19 @@ async function runPluginUpdate(opts) {
       installKind,
       message: "Auto-update is disabled."
     };
+  }
+  if (installKind === "copied") {
+    try {
+      await assertManagedCopiedPluginDir(pluginDir);
+    } catch (err) {
+      return {
+        status: "error",
+        currentVersion,
+        latestVersion: null,
+        installKind,
+        message: err instanceof Error ? err.message : String(err)
+      };
+    }
   }
   const lockToken = await acquireUpdateLock(paths.lockFile);
   if (!lockToken) {
@@ -1717,6 +1800,9 @@ async function runPluginUpdate(opts) {
         message: remote.version ? `Update available: v${currentVersion} -> v${remote.version}${reason ? ` (${reason})` : ""}.` : `Update available on branch '${remote.ref}'${reason ? ` (${reason})` : ""}.`
       };
     }
+    if (installKind === "copied") {
+      await assertManagedCopiedPluginDir(pluginDir);
+    }
     stagingDir = path3.join(
       paths.cacheDir,
       `staging-${process.pid}-${Date.now()}`
@@ -1729,6 +1815,8 @@ async function runPluginUpdate(opts) {
       "core.autocrlf=false",
       "-c",
       "core.eol=lf",
+      "-c",
+      "core.symlinks=false",
       "clone",
       "--depth",
       "1",
@@ -1740,6 +1828,8 @@ async function runPluginUpdate(opts) {
       "core.autocrlf=false",
       "-c",
       "core.eol=lf",
+      "-c",
+      "core.symlinks=false",
       "clone",
       "--depth",
       "1",

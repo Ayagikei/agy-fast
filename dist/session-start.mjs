@@ -1155,8 +1155,12 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   "Pods",
   ".swiftpm",
   ".kotlin",
+  ".konan",
   ".cxx",
   "xcuserdata",
+  "oh_modules",
+  ".ohpm",
+  ".hvigor",
   "out",
   "target",
   ".next",
@@ -1351,6 +1355,9 @@ var WORKSPACE_RULE_DIRS = [
   ".agents/rules",
   ".gemini/rules"
 ];
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
   const limitBytes = typeof options.limitBytes === "number" && Number.isFinite(options.limitBytes) && options.limitBytes > 0 ? Math.trunc(options.limitBytes) : ANTIGRAVITY_RULE_FILE_MAX_BYTES;
   const scanTimeoutMs = typeof options.scanTimeoutMs === "number" && Number.isFinite(options.scanTimeoutMs) ? Math.max(1, Math.trunc(options.scanTimeoutMs)) : DEFAULT_SCAN_TIMEOUT_MS;
@@ -1366,7 +1373,7 @@ async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
         deadlineMs
       );
       if (!res.ok) return [];
-      return res.value.filter((e) => e.isFile() && /\.md$/i.test(e.name)).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 16).map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
+      return res.value.filter((e) => e.isFile() && /\.md$/i.test(e.name)).sort((a, b) => compareCodeUnits(a.name, b.name)).slice(0, 16).map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
     })
   );
   for (const list of dirResults) {
@@ -1389,7 +1396,7 @@ async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
       };
     })
   );
-  return statResults.filter((item) => item !== null).sort((a, b) => b.bytes - a.bytes || a.relPath.localeCompare(b.relPath));
+  return statResults.filter((item) => item !== null).sort((a, b) => b.bytes - a.bytes || compareCodeUnits(a.relPath, b.relPath));
 }
 function formatRuleLimitNotice(oversized, limitBytes = ANTIGRAVITY_RULE_FILE_MAX_BYTES) {
   if (oversized.length === 0) return null;
@@ -1922,7 +1929,7 @@ function formatNestedRulesSummary(rulePaths) {
     const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
     const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
     if (aPrio !== bPrio) return aPrio - bPrio;
-    return a.localeCompare(b);
+    return a < b ? -1 : a > b ? 1 : 0;
   });
   const prefix = "Rules: ";
   const shown = [];
@@ -1983,7 +1990,7 @@ async function getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readSubdir, dea
     const aCollapse = a.isDirectory() && SNAPSHOT_COLLAPSE_DIRS_LOWER.has(a.name.toLowerCase());
     const bCollapse = b.isDirectory() && SNAPSHOT_COLLAPSE_DIRS_LOWER.has(b.name.toLowerCase());
     if (aCollapse !== bCollapse) return aCollapse ? 1 : -1;
-    return a.name.localeCompare(b.name);
+    return compareCodeUnits(a.name, b.name);
   });
   if (filteredTop.length === 0) return { treeSummary: null, rulesSummary: null };
   const lines = [];
@@ -2057,7 +2064,7 @@ ${lines.join("\n")}`, rulesSummary: null };
             const bPrio = SNAPSHOT_PRIORITY_SUBDIRS.has(b.name);
             if (aPrio !== bPrio) return aPrio ? -1 : 1;
           }
-          return a.name.localeCompare(b.name);
+          return compareCodeUnits(a.name, b.name);
         });
         if (SNAPSHOT_COLLAPSE_DIRS_LOWER.has(entry.name.toLowerCase())) {
           subResults[idx] = {
@@ -2497,7 +2504,7 @@ async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdi
         if (dirRes.ok) {
           const subDirs = dirRes.value.filter(
             (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules"
-          ).sort((a, b) => a.name.localeCompare(b.name));
+          ).sort((a, b) => compareCodeUnits(a.name, b.name));
           for (const d of subDirs) {
             if (performance.now() >= deadlineMs) break;
             const rel = `${simpleGlob[1]}/${d.name}`;
@@ -2538,7 +2545,7 @@ async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdi
       }
     }
     const topScope = [...scopes.entries()].sort(
-      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+      (a, b) => b[1] - a[1] || compareCodeUnits(a[0], b[0])
     )[0]?.[0];
     const details = [];
     if (pkgCount > 0) details.push(`${pkgCount} pkg${pkgCount === 1 ? "" : "s"}`);
@@ -2567,7 +2574,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
     const subdirs = topRes.value.filter(
       (e) => e.isDirectory() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase()) && !(rootIgnoreRules.length > 0 && isGitignored(e.name, true, rootIgnoreRules))
-    ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
+    ).sort((a, b) => compareCodeUnits(a.name, b.name)).slice(0, 8);
     let nextIdx = 0;
     const workerCount = Math.min(4, subdirs.length);
     await Promise.all(
@@ -2609,7 +2616,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
     );
   }
   subHints.sort();
-  subCues.sort((a, b) => a.name.localeCompare(b.name));
+  subCues.sort((a, b) => compareCodeUnits(a.name, b.name));
   const allHints = [...rootHints, ...subHints];
   const projectSummary = allHints.length > 0 ? `Project:
 ${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}` : null;
@@ -2741,12 +2748,12 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [
     header,
-    gitSummary,
     projectSummary,
     envSummary,
     workspacesSummary,
     rulesSummary,
-    treeSummary
+    treeSummary,
+    gitSummary
   ].filter((s) => Boolean(s));
   if (sections.length <= 1) return null;
   const full = sections.join("\n");
@@ -2818,7 +2825,15 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
-  let assembled = [header, gitPart, projectPart, envPart, workspacesPart, rulesPart, treePart].filter(Boolean).join("\n");
+  let assembled = [
+    header,
+    projectPart,
+    envPart,
+    workspacesPart,
+    rulesPart,
+    treePart,
+    gitPart
+  ].filter(Boolean).join("\n");
   if (assembled.length > maxChars) {
     assembled = fitSectionToChars(assembled, maxChars, suffix);
   }
